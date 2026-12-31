@@ -41,7 +41,7 @@ static OSStatus IOProc(AudioObjectID dev, const AudioTimeStamp *now,
 
 static OSStatus GetPropData(AudioObjectID id, AudioObjectPropertySelector sel, AudioObjectPropertyScope scope, UInt32 cap, void *out, UInt32 *sz) {
     AudioObjectPropertyAddress a = {sel, scope, 0};
-    UInt32 outSz = 0;
+    UInt32 outSz = cap;
     OSStatus st = AudioObjectGetPropertyData(id, &a, 0, NULL, &outSz, out);
     if (st != 0) return st;
     if (cap && outSz > cap) return -1;
@@ -76,8 +76,9 @@ int main(void) {
         CFStringRef uid = NULL, name = NULL;
         AudioObjectPropertyAddress ua = {kAudioDevicePropertyDeviceUID, kAudioObjectPropertyScopeGlobal, 0};
         AudioObjectPropertyAddress na = {kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal, 0};
-        UInt32 outSz = 0;
+        UInt32 outSz = sizeof(CFStringRef);
         AudioObjectGetPropertyData(devs[i], &ua, 0, NULL, &outSz, &uid);
+        outSz = sizeof(CFStringRef);
         AudioObjectGetPropertyData(devs[i], &na, 0, NULL, &outSz, &name);
         char uidBuf[128] = {0}, nameBuf[128] = {0};
         if (uid) CFStringGetCString(uid, uidBuf, sizeof(uidBuf), kCFStringEncodingUTF8);

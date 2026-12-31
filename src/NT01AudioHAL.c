@@ -408,7 +408,6 @@ static OSStatus ConfigOk(AudioServerPlugInDriverRef d, AudioObjectID id, UInt64 
 static Boolean DriverHasProperty(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t pid, const AudioObjectPropertyAddress *a) {
     (void)d; (void)pid;
     bool r = a ? HasProp(obj, a) : false;
-    if (a) TraceFmt("HP", obj, a->mSelector, a->mScope, r ? 1 : 0, 0);
     return r;
 }
 
@@ -431,7 +430,6 @@ static OSStatus DriverGetPropertyDataSize(AudioServerPlugInDriverRef d, AudioObj
     UInt32 sz = 0;
     OSStatus rc = GetProp(obj, a, 0, &sz, NULL);
     if (outSize) *outSize = sz;
-    TraceCap3("GPSZ", obj, a ? a->mSelector : 0, (int)rc, 0, sz, qsz);
     return rc;
 }
 
@@ -440,7 +438,6 @@ static OSStatus DriverGetPropertyData(AudioServerPlugInDriverRef d, AudioObjectI
     UInt32 sz = 0;
     OSStatus rc = GetProp(obj, a, cap, &sz, outData);
     if (outSize) *outSize = sz;
-    TraceCap3("GP", obj, a ? a->mSelector : 0, (int)rc, cap, sz, qsz);
     return rc;
 }
 
@@ -487,8 +484,7 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID obj, UInt32 
         gLastSampleTime = 0;
         gClockSeed++;
     }
-    fprintf(stderr, "[NT01AudioHAL] StartIO: active clients=%u\n", n);
-    fflush(stderr);
+    char b[96]; snprintf(b, sizeof(b), "StartIO active_clients=%u\n", n); TraceWrite(b);
     return 0;
 }
 
@@ -496,9 +492,8 @@ static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID obj, UInt32 c
     (void)d; (void)obj; (void)clientID;
     uint32_t n = atomic_load(&gIOClientCount);
     if (n > 0) n = atomic_fetch_sub(&gIOClientCount, 1) - 1;
-    fprintf(stderr, "[NT01AudioHAL] StopIO: active clients=%u (total out frames processed=%llu, in callbacks=%llu)\n",
-            n, (unsigned long long)atomic_load(&gOutputFramesProcessed), (unsigned long long)atomic_load(&gInputCallbacks));
-    fflush(stderr);
+    char b[160]; snprintf(b, sizeof(b), "StopIO active_clients=%u out_frames=%llu in_calls=%llu\n", n,
+        (unsigned long long)atomic_load(&gOutputFramesProcessed), (unsigned long long)atomic_load(&gInputCallbacks)); TraceWrite(b);
     return 0;
 }
 
