@@ -45,6 +45,15 @@ static void TraceFmt(const char *tag, unsigned obj, unsigned sel, unsigned scope
     TraceWrite(buf);
 }
 
+static void TraceCap3(const char *tag, unsigned obj, unsigned sel, int rc, unsigned cap, unsigned sz, unsigned qsz) {
+    char buf[256];
+    char s1[5] = {'0','0','0','0',0};
+    unsigned char *b = (unsigned char *)&sel;
+    s1[0]=b[3]; s1[1]=b[2]; s1[2]=b[1]; s1[3]=b[0];
+    snprintf(buf, sizeof(buf), "%s obj=%u sel=%s rc=0x%x cap=%u sz=%u qsz=%u\n", tag, obj, s1, (unsigned)rc, cap, sz, qsz);
+    TraceWrite(buf);
+}
+
 #define kObjDevice       2
 #define kObjStreamOut    3
 #define kObjStreamIn     4
@@ -417,7 +426,7 @@ static OSStatus DriverGetPropertyDataSize(AudioServerPlugInDriverRef d, AudioObj
     UInt32 sz = 0;
     OSStatus rc = GetProp(obj, a, 0, &sz, NULL);
     if (outSize) *outSize = sz;
-    TraceFmt("GPSZ", obj, a ? a->mSelector : 0, a ? a->mScope : 0, (int)rc, sz);
+    TraceCap3("GPSZ", obj, a ? a->mSelector : 0, (int)rc, 0, sz, qsz);
     return rc;
 }
 
@@ -426,7 +435,7 @@ static OSStatus DriverGetPropertyData(AudioServerPlugInDriverRef d, AudioObjectI
     UInt32 sz = 0;
     OSStatus rc = GetProp(obj, a, cap, &sz, outData);
     if (outSize) *outSize = sz;
-    TraceFmt("GP", obj, a ? a->mSelector : 0, a ? a->mScope : 0, (int)rc, sz);
+    TraceCap3("GP", obj, a ? a->mSelector : 0, (int)rc, cap, sz, qsz);
     return rc;
 }
 
