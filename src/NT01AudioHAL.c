@@ -58,7 +58,7 @@ static uint32_t gRefCount = 1;
 
 static void NotifyChanged(AudioObjectID objID, const AudioObjectPropertyAddress *addr) {
     if (gHost && addr) {
-        (*gHost)->PropertiesChanged(gHost, objID, 1, addr);
+        gHost->PropertiesChanged(gHost, objID, 1, addr);
     }
 }
 
@@ -304,13 +304,11 @@ static HRESULT QueryInterface(void *inDriver, REFIID inUUID, LPVOID *outInterfac
     if (!outInterface) return (HRESULT)0x80004003L; // E_POINTER
     *outInterface = NULL;
 
-    CFUUIDRef iid = CFUUIDCreateFromUUIDBytes(kCFAllocatorDefault, CFUUIDGetUUIDBytes(inUUID));
-    bool match = false;
-    if (iid) {
-        match = CFEqual(iid, kAudioServerPlugInDriverInterfaceUUID) ||
-                CFEqual(iid, CFUUIDGetConstantUUIDWithBytes(NULL, 0,0,0,0, 0,0, 0,0, 0xC0,0,0,0,0,0,0,0x46));
-        CFRelease(iid);
-    }
+    CFUUIDBytes want = CFUUIDGetUUIDBytes(kAudioServerPlugInDriverInterfaceUUID);
+    CFUUIDRef iukRef = CFUUIDGetConstantUUIDWithBytes(NULL, 0,0,0,0, 0,0, 0,0, 0xC0,0,0,0,0,0,0,0x46);
+    CFUUIDBytes iuk = CFUUIDGetUUIDBytes(iukRef);
+    bool match = (memcmp(&inUUID, &want, sizeof(CFUUIDBytes)) == 0) ||
+                 (memcmp(&inUUID, &iuk, sizeof(CFUUIDBytes)) == 0);
     if (match) {
         *outInterface = inDriver;
         gRefCount++;
