@@ -22,6 +22,28 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <fcntl.h>
+#include <unistd.h>
+
+
+static void TraceWrite(const char *msg) {
+    int fd = open("/tmp/nt01hal_trace.log", O_WRONLY | O_CREAT | O_APPEND, 0666);
+    if (fd >= 0) {
+        ssize_t n = (ssize_t)strlen(msg);
+        (void)!write(fd, msg, n);
+        close(fd);
+    }
+}
+
+static void TraceFmt(const char *tag, unsigned obj, unsigned sel, unsigned scope, int extra, unsigned extra2) {
+    char buf[256];
+    char s1[5] = {'0','0','0','0',0}, s2[5] = {0};
+    unsigned char *b = (unsigned char *)&sel;
+    s1[0]=b[3]; s1[1]=b[2]; s1[2]=b[1]; s1[3]=b[0];
+    (void)s2;
+    snprintf(buf, sizeof(buf), "%s obj=%u sel=%s(0x%x) sc=0x%x e1=%d e2=%u\n", tag, obj, s1, sel, scope, extra, extra2);
+    TraceWrite(buf);
+}
 
 #define kObjDevice       2
 #define kObjStreamOut    3
@@ -334,8 +356,7 @@ static OSStatus Initialize(AudioServerPlugInDriverRef inDriver, AudioServerPlugI
     mach_timebase_info(&tb);
     if (tb.denom != 0) { gMachNum = tb.numer; gMachDen = tb.denom; }
     gStartHostTicks = mach_absolute_time();
-    fprintf(stderr, "[NT01AudioHAL] Initialize: host=%p sampleRate=%.0f bufFrames=%u\n", (const void *)inHost, kSampleRate, gBufferFrameSize);
-    fflush(stderr);
+    TraceWrite("INIT called (trace v2)\n");
     return 0;
 }
 
@@ -354,7 +375,9 @@ static OSStatus ConfigOk(AudioServerPlugInDriverRef d, AudioObjectID id, UInt64 
 
 static Boolean DriverHasProperty(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t pid, const AudioObjectPropertyAddress *a) {
     (void)d; (void)pid;
-    return HasProp(obj, a);
+    bool r = a ? HasProp(obj, a) : false;
+    if (a) TraceFmt("HP", obj, a->mSelector, a->mScope, r ? 1 : 0, 0);
+    return r;
 }
 
 static OSStatus DriverIsPropertySettable(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t pid, const AudioObjectPropertyAddress *a, Boolean *outSettable) {
@@ -373,12 +396,20 @@ static OSStatus DriverIsPropertySettable(AudioServerPlugInDriverRef d, AudioObje
 
 static OSStatus DriverGetPropertyDataSize(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t pid, const AudioObjectPropertyAddress *a, UInt32 qsz, const void *q, UInt32 *outSize) {
     (void)d; (void)pid; (void)qsz; (void)q;
-    return GetProp(obj, a, 0, outSize, NULL);
+    UInt32 sz = 0;
+    OSStatus rc = GetProp(obj, a, 0, &sz, NULL);
+    if (outSize) *outSize = sz;
+    TraceFmt("GPSZ", obj, a ? a->mSelector : 0, a ? a->mScope : 0, (int)rc, sz);
+    return rc;
 }
 
 static OSStatus DriverGetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t pid, const AudioObjectPropertyAddress *a, UInt32 qsz, const void *q, UInt32 cap, UInt32 *outSize, void *outData) {
     (void)d; (void)pid; (void)qsz; (void)q;
-    return GetProp(obj, a, cap, outSize, outData);
+    UInt32 sz = 0;
+    OSStatus rc = GetProp(obj, a, cap, &sz, outData);
+    if (outSize) *outSize = sz;
+    TraceFmt("GP", obj, a ? a->mSelector : 0, a ? a->mScope : 0, (int)rc, sz);
+    return rc;
 }
 
 static OSStatus DriverSetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t pid, const AudioObjectPropertyAddress *a, UInt32 qsz, const void *q, UInt32 cap, const void *data) {
@@ -513,7 +544,6 @@ __attribute__((visibility("default")))
 void *AudioServerPlugIn_Initialize(CFAllocatorRef allocator, CFUUIDRef typeUUID) {
     (void)allocator;
     (void)typeUUID;
-    fprintf(stderr, "[NT01AudioHAL] Factory AudioServerPlugIn_Initialize called\n");
-    fflush(stderr);
+    TraceWrite("FACTORY called\n");
     return (void *)(&gInstance.mInterface);
 }
