@@ -173,6 +173,10 @@ static bool HasProp(AudioObjectID obj, const AudioObjectPropertyAddress *a) {
         case kAudioStreamPropertyLatency:
         case kAudioStreamPropertyVirtualFormat:
         case kAudioStreamPropertyPhysicalFormat:
+        case 'pfta':
+        case 'svfa':
+        case 'sfma':
+        case 'sfav':
             return true;
         default:
             return false;
@@ -315,7 +319,11 @@ static OSStatus GetProp(AudioObjectID obj, const AudioObjectPropertyAddress *a, 
         case kAudioStreamPropertyStartingChannel: PUT_SCALAR(UInt32, 1);
         case kAudioStreamPropertyLatency: PUT_SCALAR(UInt32, 0);
         case kAudioStreamPropertyVirtualFormat:
-        case kAudioStreamPropertyPhysicalFormat: {
+        case kAudioStreamPropertyPhysicalFormat:
+        case 'pfta':
+        case 'svfa':
+        case 'sfma':
+        case 'sfav': {
             AudioStreamBasicDescription d = MakeASBD();
             UInt32 sz = (UInt32)sizeof(d);
             *outSize = sz;
