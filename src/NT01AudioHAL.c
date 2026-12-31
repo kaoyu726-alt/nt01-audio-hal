@@ -588,7 +588,13 @@ static OSStatus GetZeroTimeStamp(AudioServerPlugInDriverRef d, AudioObjectID obj
 static OSStatus WillDoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID obj, UInt32 clientID, UInt32 op, Boolean *outWillDo, Boolean *outInPlace) {
     (void)d; (void)obj; (void)clientID;
     if (!outWillDo || !outInPlace) return kErrUnknown;
-    bool will = (op == kAudioServerPlugInIOOperationReadInput) || (op == kAudioServerPlugInIOOperationWriteMix);
+    bool will = (op == kAudioServerPlugInIOOperationReadInput) ||
+                (op == kAudioServerPlugInIOOperationWriteMix) ||
+                (op == kAudioServerPlugInIOOperationProcessOutput) ||
+                (op == kAudioServerPlugInIOOperationProcessMix) ||
+                (op == kAudioServerPlugInIOOperationMixOutput) ||
+                (op == kAudioServerPlugInIOOperationProcessInput) ||
+                (op == 'pout' || op == 'pmix' || op == 'mixo' || op == 'rite' || op == 'read');
     *outWillDo = will ? true : false;
     *outInPlace = false;
     return 0;
@@ -603,13 +609,18 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID dev, A
     (void)d; (void)dev; (void)clientID; (void)info; (void)secBuf;
     if (op == kAudioServerPlugInIOOperationReadInput) {
         atomic_fetch_add(&gInputCallbacks, 1);
-        void *dst = mainBuf;
-        if (dst && frames > 0) {
-            memset(dst, 0, (size_t)frames * kChannels * sizeof(Float32));
+        if (mainBuf && frames > 0) {
+            memset(mainBuf, 0, (size_t)frames * kChannels * sizeof(Float32));
         }
-    } else if (op == kAudioServerPlugInIOOperationWriteMix) {
+    } else {
         atomic_fetch_add(&gOutputFramesProcessed, frames);
-        (void)stream;
+        static int sLoggedOps = 0;
+        if (sLoggedOps < 8) {
+            sLoggedOps++;
+            char b[160];
+            snprintf(b, sizeof(b), "DoIO out op=0x%x stream=%u frames=%u main=%p sec=%p\n", op, stream, frames, mainBuf, secBuf);
+            TraceWrite(b);
+        }
     }
     return 0;
 }
