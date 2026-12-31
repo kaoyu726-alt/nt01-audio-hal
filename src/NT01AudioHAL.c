@@ -204,7 +204,7 @@ static OSStatus GetProp(AudioObjectID obj, const AudioObjectPropertyAddress *a, 
         UInt32 _sz = (UInt32)sizeof(TYPE); \
         *outSize = _sz; \
         if (outData) { \
-            if (cap < _sz) return kErrBadSize; \
+            if (cap < _sz) return 0; \
             memcpy(outData, &_v, _sz); \
         } \
         return 0; \
@@ -215,7 +215,7 @@ static OSStatus GetProp(AudioObjectID obj, const AudioObjectPropertyAddress *a, 
         UInt32 _sz = (UInt32)sizeof(CFStringRef); \
         *outSize = _sz; \
         if (outData) { \
-            if (cap < _sz) return kErrBadSize; \
+            if (cap < _sz) return 0; \
             *(CFStringRef *)outData = _s; \
         } \
         return 0; \
@@ -251,7 +251,7 @@ static OSStatus GetProp(AudioObjectID obj, const AudioObjectPropertyAddress *a, 
             UInt32 sz = (UInt32)sizeof(devIds);
             *outSize = sz;
             if (outData) {
-                if (cap < sz) return kErrBadSize;
+                if (cap < sz) return 0;
                 memcpy(outData, devIds, sz);
             }
             return 0;
@@ -275,7 +275,7 @@ static OSStatus GetProp(AudioObjectID obj, const AudioObjectPropertyAddress *a, 
                 UInt32 sz = (UInt32)sizeof(AudioValueRange);
                 *outSize = sz;
                 if (outData) {
-                    if (cap < sz) return kErrBadSize;
+                    if (cap < sz) return 0;
                     memcpy(outData, &r, sz);
                 }
                 return 0;
@@ -290,7 +290,7 @@ static OSStatus GetProp(AudioObjectID obj, const AudioObjectPropertyAddress *a, 
                 UInt32 sz = n * (UInt32)sizeof(AudioObjectID);
                 *outSize = sz;
                 if (outData && n > 0) {
-                    if (cap < sz) return kErrBadSize;
+                    if (cap < sz) return 0;
                     memcpy(outData, tmp, sz);
                 }
                 return 0;
@@ -303,7 +303,7 @@ static OSStatus GetProp(AudioObjectID obj, const AudioObjectPropertyAddress *a, 
                 UInt32 sz = (UInt32)bytes;
                 *outSize = sz;
                 if (outData) {
-                    if (cap < sz) return kErrBadSize;
+                    if (cap < sz) return 0;
                     memset(outData, 0, sz);
                     AudioBufferList *abl = (AudioBufferList *)outData;
                     abl->mNumberBuffers = n;
@@ -337,7 +337,7 @@ static OSStatus GetProp(AudioObjectID obj, const AudioObjectPropertyAddress *a, 
             UInt32 sz = (UInt32)sizeof(d);
             *outSize = sz;
             if (outData) {
-                if (cap < sz) return kErrBadSize;
+                if (cap < sz) return 0;
                 memcpy(outData, &d, sz);
             }
             return 0;
