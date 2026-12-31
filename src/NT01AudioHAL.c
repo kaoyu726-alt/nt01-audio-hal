@@ -577,7 +577,6 @@ static OSStatus GetZeroTimeStamp(AudioServerPlugInDriverRef d, AudioObjectID obj
     uint64_t elapsedTicks = (now >= gStartHostTicks) ? (now - gStartHostTicks) : 0;
     uint64_t elapsedNs = (uint64_t)((double)elapsedTicks * (double)gMachNum / (double)gMachDen);
     uint64_t samplePos = (elapsedNs * (uint64_t)kSampleRate) / 1000000000ULL;
-    if (gBufferFrameSize > 0) samplePos = (samplePos / gBufferFrameSize) * gBufferFrameSize;
     if (samplePos < gLastSampleTime) samplePos = gLastSampleTime; // monotonic guard
     gLastSampleTime = samplePos;
     *outSampleTime = (Float64)samplePos;
