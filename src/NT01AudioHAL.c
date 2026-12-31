@@ -14,7 +14,11 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreFoundation/CFPlugIn.h>
 #include <CoreFoundation/CFPlugInCOM.h>
+#include <IOKit/IOKitLib.h>
+#include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <pthread.h>
+#include "Nt01AudioAbi.h"
 #include <math.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -79,7 +83,17 @@ static atomic_ullong gInputCallbacks = 0;
 static uint64_t gStartHostTicks = 0;
 static uint64_t gClockSeed = 1;
 static uint64_t gMachNum = 1, gMachDen = 1;
-static uint64_t gLastSampleTime = 0;
+static _Atomic uint64_t gLastSampleTime = 0;
+static _Atomic uint64_t gTimerHzAtomic = 24000000ULL;
+
+// Kernel bridge state (Nt01Audio IOService). Lock-free in DoIOOperation/GetZeroTimeStamp.
+static pthread_mutex_t gBridgeLock = PTHREAD_MUTEX_INITIALIZER;
+static io_connect_t gConnect = 0;
+static Nt01AudioControl *gCtl = NULL;
+static int16_t *gOutRing = NULL;
+static int16_t *gInRing = NULL;
+static _Atomic int gBridgeActive = 0;
+static uint32_t gIoUsers = 0;
 
 typedef struct {
     AudioServerPlugInDriverInterface *mInterface;
@@ -252,7 +266,7 @@ static OSStatus GetProp(AudioObjectID obj, const AudioObjectPropertyAddress *a, 
     }
     if (sel == kAudioObjectPropertyName) {
         if (obj == kAudioObjectPlugInObject) PUT_CFSTR(CFSTR("NT01 Audio HAL"));
-        if (obj == kObjDevice) PUT_CFSTR(CFSTR("NT01 Virtual SmartPA"));
+        if (obj == kObjDevice) PUT_CFSTR(CFSTR("NT01 SmartPA Speakers"));
         if (obj == kObjStreamOut) PUT_CFSTR(CFSTR("NT01 Speaker"));
         if (obj == kObjVolCtrl) PUT_CFSTR(CFSTR("Master Volume"));
         if (obj == kObjMuteCtrl) PUT_CFSTR(CFSTR("Mute"));
@@ -426,6 +440,106 @@ static ULONG Release(void *inDriver) {
     return (gRefCount > 0) ? (--gRefCount) : 0;
 }
 
+
+// ── Kernel Nt01Audio bridge (lazy connect, virtual fallback) ─────────────────────────────
+
+static int MapKernelMem(uint32_t type, void **out) {
+    if (!gConnect || !out) return -1;
+    mach_vm_address_t address = 0;
+    mach_vm_size_t size = 0;
+    kern_return_t kr = IOConnectMapMemory64(gConnect, type, mach_task_self(), &address, &size, kIOMapAnywhere);
+    if (kr != kIOReturnSuccess || !address) {
+        char b[96];
+        snprintf(b, sizeof(b), "BRIDGE mapType(%u) failed kr=0x%x\n", type, (unsigned)kr);
+        TraceWrite(b);
+        return -1;
+    }
+    *out = (void *)(uintptr_t)address;
+    return 0;
+}
+
+static int ConnectKernelBridge(void) {
+    if (atomic_load_explicit(&gBridgeActive, memory_order_acquire)) return 0;
+    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(NT01_AUDIO_SERVICE_NAME));
+    if (!service) return -1;
+
+    io_connect_t conn = 0;
+    kern_return_t kr = IOServiceOpen(service, mach_task_self(), 0, &conn);
+    IOObjectRelease(service);
+    if (kr != KERN_SUCCESS || !conn) {
+        char b[96];
+        snprintf(b, sizeof(b), "BRIDGE IOServiceOpen failed kr=0x%x\n", (unsigned)kr);
+        TraceWrite(b);
+        return -1;
+    }
+
+    gConnect = conn;
+    void *ctl = NULL, *out = NULL, *in = NULL;
+    int ok = (MapKernelMem(Nt01AudioMemControl, &ctl) == 0) &&
+             (MapKernelMem(Nt01AudioMemOutput, &out) == 0);
+    Nt01AudioControl *c = (Nt01AudioControl *)ctl;
+    if (ok && (c->magic != NT01_AUDIO_MAGIC || c->version != NT01_AUDIO_VERSION ||
+               c->ring_frames != NT01_AUDIO_RING_FRAMES)) {
+        char b[128];
+        snprintf(b, sizeof(b), "BRIDGE ABI mismatch magic=0x%x ver=%u ring=%u\n",
+                 (unsigned)c->magic, (unsigned)c->version, (unsigned)c->ring_frames);
+        TraceWrite(b);
+        ok = 0;
+    }
+    if (ok) {
+        (void)MapKernelMem(Nt01AudioMemInput, &in);
+        gCtl = c;
+        gOutRing = (int16_t *)out;
+        gInRing = (int16_t *)in;
+        atomic_store_explicit(&gBridgeActive, 1, memory_order_release);
+        TraceWrite("BRIDGE connected to kernel Nt01Audio (ring mapped)\n");
+        return 0;
+    }
+
+    IOServiceClose(conn);
+    gConnect = 0;
+    gCtl = NULL;
+    gOutRing = NULL;
+    gInRing = NULL;
+    atomic_store_explicit(&gBridgeActive, 0, memory_order_release);
+    return -1;
+}
+
+static float GainForVolume(Float32 vol) {
+    if (vol <= 0.0f) return 0.0f;
+    if (vol > 1.0f) vol = 1.0f;
+    const Float32 r = 1.0f - vol;
+    const Float32 db = -36.0f * r * r;  // -36 dB quadratic taper (gentle, standard)
+    return powf(10.0f, db / 20.0f);
+}
+
+static void AtomicMaxU64(volatile uint64_t *dst, uint64_t v) {
+    uint64_t cur = __atomic_load_n(dst, __ATOMIC_RELAXED);
+    while (v > cur && !__atomic_compare_exchange_n(dst, &cur, v, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+    }
+}
+
+static inline void MixStereoAtomic(int16_t *dstPair, Float32 fl, Float32 fr) {
+    Float32 vl = fl * 32767.0f, vr = fr * 32767.0f;
+    const int32_t dl = (int32_t)(vl > 32767.0f ? 32767 : vl < -32768.0f ? -32768 : vl);
+    const int32_t dr = (int32_t)(vr > 32767.0f ? 32767 : vr < -32768.0f ? -32768 : vr);
+    if (dl == 0 && dr == 0) return;
+    _Atomic uint32_t *slot = (_Atomic uint32_t *)(void *)dstPair;
+    uint32_t oldv = atomic_load_explicit(slot, memory_order_relaxed);
+    for (;;) {
+        int32_t l = (int32_t)(int16_t)(oldv & 0xFFFFu) + dl;
+        int32_t r = (int32_t)(int16_t)(oldv >> 16) + dr;
+        if (l > 32767) l = 32767; else if (l < -32768) l = -32768;
+        if (r > 32767) r = 32767; else if (r < -32768) r = -32768;
+        const uint32_t newv = ((uint32_t)(uint16_t)(int16_t)l) |
+                              (((uint32_t)(uint16_t)(int16_t)r) << 16);
+        if (atomic_compare_exchange_weak_explicit(slot, &oldv, newv,
+                                                  memory_order_acq_rel, memory_order_relaxed)) {
+            break;
+        }
+    }
+}
+
 static OSStatus Initialize(AudioServerPlugInDriverRef inDriver, AudioServerPlugInHostRef inHost) {
     (void)inDriver;
     gHost = inHost;
@@ -433,7 +547,9 @@ static OSStatus Initialize(AudioServerPlugInDriverRef inDriver, AudioServerPlugI
     mach_timebase_info(&tb);
     if (tb.denom != 0) { gMachNum = tb.numer; gMachDen = tb.denom; }
     gStartHostTicks = mach_absolute_time();
-    TraceWrite("INIT called (trace v2)\n");
+    uint64_t thz = (tb.numer && tb.denom) ? (1000000000ULL * (uint64_t)tb.denom) / (uint64_t)tb.numer : 24000000ULL;
+    if (thz) atomic_store(&gTimerHzAtomic, thz);
+    TraceWrite("INIT called (M1 speaker bridge)\n");
     return 0;
 }
 
@@ -550,23 +666,50 @@ static OSStatus DriverSetPropertyData(AudioServerPlugInDriverRef d, AudioObjectI
 }
 
 static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID obj, UInt32 clientID) {
-    (void)d; (void)obj; (void)clientID;
+    (void)d; (void)obj;
+    pthread_mutex_lock(&gBridgeLock);
     uint32_t n = atomic_fetch_add(&gIOClientCount, 1) + 1;
-    if (n == 1) {
-        gStartHostTicks = mach_absolute_time();
-        gLastSampleTime = 0;
+    if (gIoUsers == 0) {
+        uint64_t anchor = mach_absolute_time();
+        gStartHostTicks = anchor;
+        atomic_store(&gLastSampleTime, 0);
         gClockSeed++;
+        if (gIoUsers == 0 && !atomic_load(&gBridgeActive)) {
+            (void)ConnectKernelBridge();
+        }
+        if (atomic_load(&gBridgeActive) && gConnect) {
+            uint64_t inSc[1] = { anchor };
+            kern_return_t kr = IOConnectCallScalarMethod(gConnect, Nt01AudioSelStartOutput,
+                                                         inSc, 1, NULL, NULL);
+            char b[128];
+            snprintf(b, sizeof(b), "StartIO bridge=1 StartOutput kr=0x%x users=%u\n",
+                     (unsigned)kr, gIoUsers + 1u);
+            TraceWrite(b);
+        } else {
+            TraceWrite("StartIO virtual fallback (kernel bridge not active)\n");
+        }
     }
-    char b[96]; snprintf(b, sizeof(b), "StartIO active_clients=%u\n", n); TraceWrite(b);
+    gIoUsers++;
+    char b[96]; snprintf(b, sizeof(b), "StartIO client=%u active_clients=%u\n", clientID, n); TraceWrite(b);
+    pthread_mutex_unlock(&gBridgeLock);
     return 0;
 }
 
 static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID obj, UInt32 clientID) {
-    (void)d; (void)obj; (void)clientID;
+    (void)d; (void)obj;
+    pthread_mutex_lock(&gBridgeLock);
     uint32_t n = atomic_load(&gIOClientCount);
     if (n > 0) n = atomic_fetch_sub(&gIOClientCount, 1) - 1;
-    char b[160]; snprintf(b, sizeof(b), "StopIO active_clients=%u out_frames=%llu in_calls=%llu\n", n,
-        (unsigned long long)atomic_load(&gOutputFramesProcessed), (unsigned long long)atomic_load(&gInputCallbacks)); TraceWrite(b);
+    if (gIoUsers > 0) gIoUsers--;
+    if (gIoUsers == 0 && atomic_load(&gBridgeActive) && gConnect) {
+        (void)IOConnectCallScalarMethod(gConnect, Nt01AudioSelStopOutput, NULL, 0, NULL, NULL);
+    }
+    char b[192];
+    snprintf(b, sizeof(b), "StopIO client=%u active_clients=%u out_frames=%llu in_calls=%llu\n", clientID, n,
+             (unsigned long long)atomic_load(&gOutputFramesProcessed),
+             (unsigned long long)atomic_load(&gInputCallbacks));
+    TraceWrite(b);
+    pthread_mutex_unlock(&gBridgeLock);
     return 0;
 }
 
@@ -574,11 +717,19 @@ static OSStatus GetZeroTimeStamp(AudioServerPlugInDriverRef d, AudioObjectID obj
     (void)d; (void)obj; (void)clientID;
     if (!outSampleTime || !outHostTime || !outSeed) return kErrUnknown;
     uint64_t now = mach_absolute_time();
-    uint64_t elapsedTicks = (now >= gStartHostTicks) ? (now - gStartHostTicks) : 0;
-    uint64_t elapsedNs = (uint64_t)((double)elapsedTicks * (double)gMachNum / (double)gMachDen);
-    uint64_t samplePos = (elapsedNs * (uint64_t)kSampleRate) / 1000000000ULL;
-    if (samplePos < gLastSampleTime) samplePos = gLastSampleTime; // monotonic guard
-    gLastSampleTime = samplePos;
+    uint64_t start = __atomic_load_n(&gStartHostTicks, __ATOMIC_RELAXED);
+    uint64_t elapsedTicks = (now >= start) ? (now - start) : 0;
+    uint64_t thz = atomic_load(&gTimerHzAtomic);
+    uint64_t samplePos = (thz > 0) ? ((elapsedTicks * (uint64_t)kSampleRate) / thz) : 0;
+    uint64_t last = atomic_load_explicit(&gLastSampleTime, memory_order_relaxed);
+    for (;;) {
+        uint64_t next = (samplePos < last) ? last : samplePos;
+        if (next == last || atomic_compare_exchange_weak_explicit(&gLastSampleTime, &last, next,
+                                                                  memory_order_relaxed, memory_order_relaxed)) {
+            samplePos = next;
+            break;
+        }
+    }
     *outSampleTime = (Float64)samplePos;
     *outHostTime = now;
     *outSeed = gClockSeed;
@@ -588,15 +739,11 @@ static OSStatus GetZeroTimeStamp(AudioServerPlugInDriverRef d, AudioObjectID obj
 static OSStatus WillDoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID obj, UInt32 clientID, UInt32 op, Boolean *outWillDo, Boolean *outInPlace) {
     (void)d; (void)obj; (void)clientID;
     if (!outWillDo || !outInPlace) return kErrUnknown;
-    bool will = (op == kAudioServerPlugInIOOperationReadInput) ||
-                (op == kAudioServerPlugInIOOperationWriteMix) ||
-                (op == kAudioServerPlugInIOOperationProcessOutput) ||
-                (op == kAudioServerPlugInIOOperationProcessMix) ||
-                (op == kAudioServerPlugInIOOperationMixOutput) ||
-                (op == kAudioServerPlugInIOOperationProcessInput) ||
-                (op == 'pout' || op == 'pmix' || op == 'mixo' || op == 'rite' || op == 'read');
-    *outWillDo = will ? true : false;
-    *outInPlace = false;
+    // WriteMix ('rite') is Apple's required device ring-buffer delivery stage; do not also
+    // consume MixOutput ('mixo') so CoreAudio proceeds through to WriteMix once per cycle.
+    *outWillDo = (op == kAudioServerPlugInIOOperationWriteMix ||
+                  op == kAudioServerPlugInIOOperationReadInput) ? true : false;
+    *outInPlace = true;
     return 0;
 }
 
@@ -606,14 +753,40 @@ static OSStatus BeginEndIOOk(AudioServerPlugInDriverRef d, AudioObjectID obj, UI
 }
 
 static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID dev, AudioObjectID stream, UInt32 clientID, UInt32 op, UInt32 frames, const AudioServerPlugInIOCycleInfo *info, void *mainBuf, void *secBuf) {
-    (void)d; (void)dev; (void)clientID; (void)info; (void)secBuf;
+    (void)d; (void)dev; (void)clientID; (void)secBuf;
     if (op == kAudioServerPlugInIOOperationReadInput) {
         atomic_fetch_add(&gInputCallbacks, 1);
         if (mainBuf && frames > 0) {
             memset(mainBuf, 0, (size_t)frames * kChannels * sizeof(Float32));
         }
-    } else {
+        return 0;
+    }
+    if (op == kAudioServerPlugInIOOperationWriteMix) {
         atomic_fetch_add(&gOutputFramesProcessed, frames);
+        if (stream != kObjStreamOut || frames == 0 || !mainBuf) return 0;
+
+        if (atomic_load_explicit(&gBridgeActive, memory_order_acquire) && gOutRing && gCtl) {
+            uint64_t nowHost = mach_absolute_time();
+            uint64_t start = __atomic_load_n(&gStartHostTicks, __ATOMIC_RELAXED);
+            uint64_t thz = atomic_load(&gTimerHzAtomic);
+            uint64_t elapsedFrames = (thz > 0 && nowHost >= start) ? ((nowHost - start) * (uint64_t)kSampleRate) / thz : 0;
+            uint64_t t = info ? (uint64_t)info->mOutputTime.mSampleTime : elapsedFrames;
+            // Guard against initial sample-time offsets outside our shared ring coordinate window.
+            if (t + frames / 2u < elapsedFrames || t > elapsedFrames + (uint64_t)NT01_AUDIO_RING_FRAMES / 2u) {
+                t = elapsedFrames;
+            }
+
+            const Float32 g = (gMute ? 0.0f : GainForVolume(gVolume));
+            if (g > 0.0f) {
+                const Float32 *src = (const Float32 *)mainBuf;
+                for (UInt32 i = 0; i < frames; ++i, ++t) {
+                    MixStereoAtomic(gOutRing + 2u * ((size_t)t % NT01_AUDIO_RING_FRAMES), src[2u * i] * g, src[2u * i + 1u] * g);
+                }
+                AtomicMaxU64(&gCtl->out_written, t);
+                __atomic_store_n(&gCtl->out_written_host, nowHost, __ATOMIC_RELEASE);
+            }
+        }
+        return 0;
     }
     return 0;
 }

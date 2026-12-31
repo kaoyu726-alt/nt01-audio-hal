@@ -15,7 +15,7 @@ CFLAGS=(-arch arm64 -mmacosx-version-min=13.0 -isysroot "$SDK" -Wall -Wextra -Wn
 
 echo "=== Compiling HAL bundle ==="
 clang -bundle "${CFLAGS[@]}" src/NT01AudioHAL.c \
-  -framework CoreAudio -framework CoreFoundation \
+  -framework CoreAudio -framework CoreFoundation -framework IOKit \
   -o "$BUNDLE/Contents/MacOS/NT01AudioHAL"
 
 echo "=== Compiling AudioHALProbe ==="
