@@ -134,6 +134,47 @@ int main(void) {
     AudioObjectGetPropertyData(target, &volAddr, 0, NULL, &asz, &after);
     CHECK("volume_set_roundtrip_0_5", vs_set == 0 && fabs(after - 0.5f) < 0.001, "set rc=%d readback=%.3f", vs_set, after);
 
+    AudioObjectPropertyAddress ctrlListAddr = {kAudioObjectPropertyControlList, kAudioObjectPropertyScopeGlobal, 0};
+    UInt32 clBytes = 0;
+    OSStatus clsz = AudioObjectGetPropertyDataSize(target, &ctrlListAddr, 0, NULL, &clBytes);
+    AudioObjectID ctrls[8] = {0};
+    if (clBytes <= sizeof(ctrls) && clBytes > 0) {
+        UInt32 inCap = clBytes;
+        AudioObjectGetPropertyData(target, &ctrlListAddr, 0, NULL, &inCap, ctrls);
+    }
+    UInt32 nCtrls = (clsz == 0) ? (clBytes / sizeof(AudioObjectID)) : 0;
+    printf("Device ControlList count=%u\n", nCtrls);
+    AudioObjectID volCtrl = 0, muteCtrl = 0;
+    for (UInt32 i = 0; i < nCtrls && i < 8; i++) {
+        UInt32 cls = 0; UInt32 csz = sizeof(cls);
+        AudioObjectPropertyAddress ca = {kAudioObjectPropertyClass, kAudioObjectPropertyScopeGlobal, 0};
+        AudioObjectGetPropertyData(ctrls[i], &ca, 0, NULL, &csz, &cls);
+        printf("  control[%u] id=%u class=0x%x\n", i, ctrls[i], cls);
+        if (cls == 'vlme') volCtrl = ctrls[i];
+        if (cls == 'mute') muteCtrl = ctrls[i];
+    }
+    CHECK("volume_and_mute_controls_present", volCtrl != 0 && muteCtrl != 0, "volCtrl=%u muteCtrl=%u", volCtrl, muteCtrl);
+
+    if (volCtrl) {
+        AudioObjectPropertyAddress lcsvAddr = {'lcsv', kAudioObjectPropertyScopeOutput, 0};
+        Float32 lv = 0.33f;
+        OSStatus lset = AudioObjectSetPropertyData(volCtrl, &lcsvAddr, 0, NULL, sizeof(lv), &lv);
+        Float32 lread = -1.0f; UInt32 lrsz = sizeof(lread);
+        AudioObjectGetPropertyData(volCtrl, &lcsvAddr, 0, NULL, &lrsz, &lread);
+        CHECK("volume_control_lcsv_roundtrip", lset == 0 && fabs(lread - 0.33f) < 0.001, "set 0.33 rc=%d readback=%.3f", lset, lread);
+        Float32 back1 = 1.0f;
+        AudioObjectSetPropertyData(volCtrl, &lcsvAddr, 0, NULL, sizeof(back1), &back1);
+    }
+    if (muteCtrl) {
+        AudioObjectPropertyAddress bcvlAddr = {'bcvl', kAudioObjectPropertyScopeOutput, 0};
+        UInt32 mv = 1, mread = 0; UInt32 mrsz = sizeof(mread);
+        OSStatus mset = AudioObjectSetPropertyData(muteCtrl, &bcvlAddr, 0, NULL, sizeof(mv), &mv);
+        AudioObjectGetPropertyData(muteCtrl, &bcvlAddr, 0, NULL, &mrsz, &mread);
+        CHECK("mute_control_bcvl_roundtrip", mset == 0 && mread == 1, "mute set rc=%d read=%u", mset, mread);
+        UInt32 mzero = 0;
+        AudioObjectSetPropertyData(muteCtrl, &bcvlAddr, 0, NULL, sizeof(mzero), &mzero);
+    }
+
     Float32 one = 1.0f;
     AudioObjectSetPropertyData(target, &volAddr, 0, NULL, sizeof(one), &one);
 

@@ -57,6 +57,8 @@ static void TraceCap3(const char *tag, unsigned obj, unsigned sel, int rc, unsig
 #define kObjDevice       2
 #define kObjStreamOut    3
 #define kObjStreamIn     4
+#define kObjVolCtrl      5
+#define kObjMuteCtrl     6
 
 #define kErrNoObject     ((OSStatus)'BObj')
 #define kErrBadSize      ((OSStatus)'!siz')
@@ -109,7 +111,15 @@ static AudioStreamBasicDescription MakeASBD(void) {
 }
 
 static bool IsValidObject(AudioObjectID id) {
-    return id == kAudioObjectPlugInObject || id == kObjDevice || id == kObjStreamOut || id == kObjStreamIn;
+    return id == kAudioObjectPlugInObject || id == kObjDevice || id == kObjStreamOut || id == kObjStreamIn || id == kObjVolCtrl || id == kObjMuteCtrl;
+}
+
+static float VolToDb(float v) { return (v - 1.0f) * 60.0f; }
+static float DbToVol(float db) {
+    float v = 1.0f + db / 60.0f;
+    if (v < 0.0f) v = 0.0f;
+    if (v > 1.0f) v = 1.0f;
+    return v;
 }
 
 static UInt32 StreamIDsForScope(AudioObjectPropertyScope scope, AudioObjectID *out, UInt32 cap) {
@@ -139,13 +149,20 @@ static bool HasProp(AudioObjectID obj, const AudioObjectPropertyAddress *a) {
         case kAudioObjectPropertyName:
             return true;
         case kAudioObjectPropertyManufacturer:
-            return obj != kObjStreamOut && obj != kObjStreamIn;
+            return obj == kAudioObjectPlugInObject || obj == kObjDevice;
         default:
             break;
     }
 
     if (obj == kAudioObjectPlugInObject) {
         return (sel == kAudioPlugInPropertyResourceBundle) || (sel == kAudioHardwarePropertyDevices);
+    }
+
+    if (obj == kObjVolCtrl) {
+        return (sel == 'cscp' || sel == 'celm' || sel == 'lcsv' || sel == 'lcdv' || sel == 'lcdr');
+    }
+    if (obj == kObjMuteCtrl) {
+        return (sel == 'cscp' || sel == 'celm' || sel == 'bcvl');
     }
 
     if (obj == kObjDevice) {
@@ -222,27 +239,27 @@ static OSStatus GetProp(AudioObjectID obj, const AudioObjectPropertyAddress *a, 
         return 0; \
     } while (0)
 
-    switch (sel) {
-        case kAudioObjectPropertyBaseClass: {
-            UInt32 base = 'aobj';
-            PUT_SCALAR(UInt32, base);
-        }
-        case kAudioObjectPropertyClass: {
-            UInt32 cls = 'aobj';
-            if (obj == kObjDevice) cls = 'adev';
-            else if (obj == kObjStreamOut || obj == kObjStreamIn) cls = 'astr';
-            else cls = 'aplg';
-            PUT_SCALAR(UInt32, cls);
-        }
-        case kAudioObjectPropertyName:
-            if (obj == kAudioObjectPlugInObject) PUT_CFSTR(CFSTR("NT01 Audio HAL"));
-            if (obj == kObjDevice) PUT_CFSTR(CFSTR("NT01 Virtual SmartPA"));
-            if (obj == kObjStreamOut) PUT_CFSTR(CFSTR("NT01 Speaker"));
-            PUT_CFSTR(CFSTR("NT01 Mic"));
-        case kAudioObjectPropertyManufacturer:
-            PUT_CFSTR(CFSTR("UniXNU"));
-        default:
-            break;
+    if (sel == kAudioObjectPropertyBaseClass) {
+        PUT_SCALAR(UInt32, (obj == kObjVolCtrl || obj == kObjMuteCtrl) ? (UInt32)'actl' : (UInt32)'aobj');
+    }
+    if (sel == kAudioObjectPropertyClass) {
+        UInt32 cls = 'aplg';
+        if (obj == kObjDevice) cls = 'adev';
+        else if (obj == kObjStreamOut || obj == kObjStreamIn) cls = 'astr';
+        else if (obj == kObjVolCtrl) cls = 'vlme';
+        else if (obj == kObjMuteCtrl) cls = 'mute';
+        PUT_SCALAR(UInt32, cls);
+    }
+    if (sel == kAudioObjectPropertyName) {
+        if (obj == kAudioObjectPlugInObject) PUT_CFSTR(CFSTR("NT01 Audio HAL"));
+        if (obj == kObjDevice) PUT_CFSTR(CFSTR("NT01 Virtual SmartPA"));
+        if (obj == kObjStreamOut) PUT_CFSTR(CFSTR("NT01 Speaker"));
+        if (obj == kObjVolCtrl) PUT_CFSTR(CFSTR("Master Volume"));
+        if (obj == kObjMuteCtrl) PUT_CFSTR(CFSTR("Mute"));
+        PUT_CFSTR(CFSTR("NT01 Mic"));
+    }
+    if (sel == kAudioObjectPropertyManufacturer) {
+        PUT_CFSTR(CFSTR("UniXNU"));
     }
 
     if (obj == kAudioObjectPlugInObject) {
@@ -258,6 +275,31 @@ static OSStatus GetProp(AudioObjectID obj, const AudioObjectPropertyAddress *a, 
             return 0;
         }
         *outSize = 0; return 0;
+    }
+
+    if (obj == kObjVolCtrl) {
+        switch (sel) {
+            case 'cscp': PUT_SCALAR(UInt32, kAudioObjectPropertyScopeOutput);
+            case 'celm': PUT_SCALAR(UInt32, 0);
+            case 'lcsv': PUT_SCALAR(Float32, gVolume);
+            case 'lcdv': PUT_SCALAR(Float32, VolToDb(gVolume));
+            case 'lcdr': {
+                AudioValueRange r = {-60.0, 0.0};
+                UInt32 sz = (UInt32)sizeof(r);
+                *outSize = sz;
+                if (outData && cap >= sz) memcpy(outData, &r, sz);
+                return 0;
+            }
+            default: *outSize = 0; return 0;
+        }
+    }
+    if (obj == kObjMuteCtrl) {
+        switch (sel) {
+            case 'cscp': PUT_SCALAR(UInt32, kAudioObjectPropertyScopeOutput);
+            case 'celm': PUT_SCALAR(UInt32, 0);
+            case 'bcvl': PUT_SCALAR(UInt32, gMute);
+            default: *outSize = 0; return 0;
+        }
     }
 
     if (obj == kObjDevice) {
@@ -286,7 +328,10 @@ static OSStatus GetProp(AudioObjectID obj, const AudioObjectPropertyAddress *a, 
             case kAudioDevicePropertyVolumeScalar: PUT_SCALAR(Float32, gVolume);
             case kAudioDevicePropertyMute: PUT_SCALAR(UInt32, gMute);
             case 'ctrl': {
-                *outSize = 0;
+                AudioObjectID cl[2] = { kObjVolCtrl, kObjMuteCtrl };
+                UInt32 sz = (UInt32)sizeof(cl);
+                *outSize = sz;
+                if (outData && cap >= sz) memcpy(outData, cl, sz);
                 return 0;
             }
             case kAudioDevicePropertyStreams: {
@@ -416,7 +461,11 @@ static OSStatus DriverIsPropertySettable(AudioServerPlugInDriverRef d, AudioObje
     if (!outSettable) return kErrUnknown;
     if (!HasProp(obj, a)) return kErrNoObject;
     bool s = false;
-    if (obj == kObjDevice) {
+    if (obj == kObjVolCtrl) {
+        s = (a->mSelector == 'lcsv' || a->mSelector == 'lcdv');
+    } else if (obj == kObjMuteCtrl) {
+        s = (a->mSelector == 'bcvl');
+    } else if (obj == kObjDevice) {
         if (a->mSelector == kAudioDevicePropertyVolumeScalar || a->mSelector == kAudioDevicePropertyMute || a->mSelector == kAudioDevicePropertyBufferFrameSize) {
             s = true;
         }
@@ -444,6 +493,34 @@ static OSStatus DriverGetPropertyData(AudioServerPlugInDriverRef d, AudioObjectI
 static OSStatus DriverSetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t pid, const AudioObjectPropertyAddress *a, UInt32 qsz, const void *q, UInt32 cap, const void *data) {
     (void)d; (void)pid; (void)qsz; (void)q;
     if (!IsValidObject(obj) || !a || !data) return kErrUnknown;
+    char msg[128];
+
+    if (obj == kObjVolCtrl) {
+        if (a->mSelector == 'lcsv' && cap >= sizeof(Float32)) {
+            float v = *(const float *)data;
+            if (v < 0.0f) v = 0.0f;
+            if (v > 1.0f) v = 1.0f;
+            gVolume = v;
+        } else if (a->mSelector == 'lcdv' && cap >= sizeof(Float32)) {
+            gVolume = DbToVol(*(const float *)data);
+        } else return kErrNoSupport;
+        AudioObjectPropertyAddress da = { kAudioDevicePropertyVolumeScalar, kAudioObjectPropertyScopeOutput, 0 };
+        NotifyChanged(obj, a);
+        NotifyChanged(kObjDevice, &da);
+        snprintf(msg, sizeof(msg), "CtrlVolume set -> gVolume=%.3f\n", gVolume); TraceWrite(msg);
+        return 0;
+    }
+    if (obj == kObjMuteCtrl) {
+        if (a->mSelector == 'bcvl' && cap >= sizeof(UInt32)) {
+            gMute = (*(const UInt32 *)data) ? 1u : 0u;
+            AudioObjectPropertyAddress da = { kAudioDevicePropertyMute, kAudioObjectPropertyScopeOutput, 0 };
+            NotifyChanged(obj, a);
+            NotifyChanged(kObjDevice, &da);
+            snprintf(msg, sizeof(msg), "CtrlMute set -> gMute=%u\n", gMute); TraceWrite(msg);
+            return 0;
+        }
+        return kErrNoSupport;
+    }
 
     if (obj == kObjDevice) {
         if (a->mSelector == kAudioDevicePropertyVolumeScalar && cap >= sizeof(Float32)) {
@@ -452,15 +529,13 @@ static OSStatus DriverSetPropertyData(AudioServerPlugInDriverRef d, AudioObjectI
             if (v > 1.0f) v = 1.0f;
             gVolume = v;
             NotifyChanged(obj, a);
-            fprintf(stderr, "[NT01AudioHAL] Volume set to %.3f\n", gVolume);
-            fflush(stderr);
+            snprintf(msg, sizeof(msg), "DevVolume set -> gVolume=%.3f\n", gVolume); TraceWrite(msg);
             return 0;
         }
         if (a->mSelector == kAudioDevicePropertyMute && cap >= sizeof(UInt32)) {
             gMute = (*(const UInt32 *)data) ? 1u : 0u;
             NotifyChanged(obj, a);
-            fprintf(stderr, "[NT01AudioHAL] Mute set to %u\n", gMute);
-            fflush(stderr);
+            snprintf(msg, sizeof(msg), "DevMute set -> gMute=%u\n", gMute); TraceWrite(msg);
             return 0;
         }
         if (a->mSelector == kAudioDevicePropertyBufferFrameSize && cap >= sizeof(UInt32)) {
@@ -468,8 +543,6 @@ static OSStatus DriverSetPropertyData(AudioServerPlugInDriverRef d, AudioObjectI
             if (f < 64 || f > 4096) return kErrUnknown;
             gBufferFrameSize = f;
             NotifyChanged(obj, a);
-            fprintf(stderr, "[NT01AudioHAL] BufferFrameSize set to %u\n", f);
-            fflush(stderr);
             return 0;
         }
     }
