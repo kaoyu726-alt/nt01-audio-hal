@@ -136,7 +136,7 @@ static bool HasProp(AudioObjectID obj, const AudioObjectPropertyAddress *a) {
     }
 
     if (obj == kAudioObjectPlugInObject) {
-        return sel == kAudioPlugInPropertyResourceBundle;
+        return (sel == kAudioPlugInPropertyResourceBundle) || (sel == kAudioHardwarePropertyDevices);
     }
 
     if (obj == kObjDevice) {
@@ -233,6 +233,16 @@ static OSStatus GetProp(AudioObjectID obj, const AudioObjectPropertyAddress *a, 
 
     if (obj == kAudioObjectPlugInObject) {
         if (sel == kAudioPlugInPropertyResourceBundle) PUT_CFSTR(CFSTR(""));
+        if (sel == kAudioHardwarePropertyDevices) {
+            AudioObjectID devIds[1] = { kObjDevice };
+            UInt32 sz = (UInt32)sizeof(devIds);
+            *outSize = sz;
+            if (outData) {
+                if (cap < sz) return kErrBadSize;
+                memcpy(outData, devIds, sz);
+            }
+            return 0;
+        }
         return kErrUnknown;
     }
 
