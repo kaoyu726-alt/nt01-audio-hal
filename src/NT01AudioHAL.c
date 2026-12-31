@@ -162,6 +162,7 @@ static bool HasProp(AudioObjectID obj, const AudioObjectPropertyAddress *a) {
             case kAudioDevicePropertyClockIsStable:
             case kAudioDevicePropertyBufferFrameSize:
             case kAudioDevicePropertyBufferFrameSizeRange:
+            case 'ctrl':
                 return true;
             case kAudioDevicePropertyLatency:
             case kAudioDevicePropertySafetyOffset:
@@ -256,7 +257,7 @@ static OSStatus GetProp(AudioObjectID obj, const AudioObjectPropertyAddress *a, 
             }
             return 0;
         }
-        return kErrUnknown;
+        *outSize = 0; return 0;
     }
 
     if (obj == kObjDevice) {
@@ -284,6 +285,10 @@ static OSStatus GetProp(AudioObjectID obj, const AudioObjectPropertyAddress *a, 
             case kAudioDevicePropertySafetyOffset: PUT_SCALAR(UInt32, 64);
             case kAudioDevicePropertyVolumeScalar: PUT_SCALAR(Float32, gVolume);
             case kAudioDevicePropertyMute: PUT_SCALAR(UInt32, gMute);
+            case 'ctrl': {
+                *outSize = 0;
+                return 0;
+            }
             case kAudioDevicePropertyStreams: {
                 AudioObjectID tmp[2];
                 UInt32 n = StreamIDsForScope(sc, tmp, 2);
@@ -316,7 +321,7 @@ static OSStatus GetProp(AudioObjectID obj, const AudioObjectPropertyAddress *a, 
                 return 0;
             }
             default:
-                return kErrUnknown;
+                *outSize = 0; return 0;
         }
     }
 
@@ -343,7 +348,7 @@ static OSStatus GetProp(AudioObjectID obj, const AudioObjectPropertyAddress *a, 
             return 0;
         }
         default:
-            return kErrUnknown;
+            *outSize = 0; return 0;
     }
 }
 
