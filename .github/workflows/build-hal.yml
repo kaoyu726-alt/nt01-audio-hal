@@ -2,13 +2,21 @@ name: Build NT01 CoreAudio HAL Plug-in
 
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "macOS runner pool"
+        type: choice
+        options:
+          - macos-15
+          - macos-26
+        default: macos-15
 
 permissions:
   contents: read
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
