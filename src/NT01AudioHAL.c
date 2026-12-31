@@ -577,6 +577,7 @@ static OSStatus GetZeroTimeStamp(AudioServerPlugInDriverRef d, AudioObjectID obj
     uint64_t elapsedTicks = (now >= gStartHostTicks) ? (now - gStartHostTicks) : 0;
     uint64_t elapsedNs = (uint64_t)((double)elapsedTicks * (double)gMachNum / (double)gMachDen);
     uint64_t samplePos = (elapsedNs * (uint64_t)kSampleRate) / 1000000000ULL;
+    if (gBufferFrameSize > 0) samplePos = (samplePos / gBufferFrameSize) * gBufferFrameSize;
     if (samplePos < gLastSampleTime) samplePos = gLastSampleTime; // monotonic guard
     gLastSampleTime = samplePos;
     *outSampleTime = (Float64)samplePos;
@@ -614,13 +615,6 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID dev, A
         }
     } else {
         atomic_fetch_add(&gOutputFramesProcessed, frames);
-        static int sLoggedOps = 0;
-        if (sLoggedOps < 8) {
-            sLoggedOps++;
-            char b[160];
-            snprintf(b, sizeof(b), "DoIO out op=0x%x stream=%u frames=%u main=%p sec=%p\n", op, stream, frames, mainBuf, secBuf);
-            TraceWrite(b);
-        }
     }
     return 0;
 }
