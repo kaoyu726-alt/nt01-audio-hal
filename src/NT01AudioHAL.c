@@ -19,6 +19,7 @@
 #include <mach/mach_time.h>
 #include <pthread.h>
 #include "Nt01AudioAbi.h"
+#include "Nt01HalTiming.h"
 #include <math.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -82,10 +83,9 @@ static atomic_ullong gBridgeFramesWritten = 0;
 static atomic_uint gOutputOperation = 0;
 static atomic_ullong gInputCallbacks = 0;
 
-static uint64_t gStartHostTicks = 0;
-static uint64_t gClockSeed = 1;
+static _Atomic uint64_t gStartHostTicks = 0;
 static uint64_t gMachNum = 1, gMachDen = 1;
-static _Atomic uint64_t gLastSampleTime = 0;
+static _Atomic uint64_t gFallbackFrames = 0, gDroppedFrames = 0;
 static _Atomic uint64_t gTimerHzAtomic = 24000000ULL;
 
 // Kernel bridge state (Nt01Audio IOService). Lock-free in DoIOOperation/GetZeroTimeStamp.
@@ -324,7 +324,7 @@ static OSStatus GetProp(AudioObjectID obj, const AudioObjectPropertyAddress *a, 
             case kAudioDevicePropertyModelUID:  PUT_CFSTR(CFSTR("org.unixnu.nt01audiohal.model"));
             case kAudioDevicePropertyTransportType: PUT_SCALAR(UInt32, kAudioDeviceTransportTypeBuiltIn);
             case kAudioDevicePropertyClockDomain: PUT_SCALAR(UInt32, 0);
-            case kAudioDevicePropertyZeroTimeStampPeriod: PUT_SCALAR(UInt32, gBufferFrameSize);
+            case kAudioDevicePropertyZeroTimeStampPeriod: PUT_SCALAR(UInt32, NT01_AUDIO_ZTS_PERIOD_FRAMES);
             case kAudioDevicePropertyClockAlgorithm: PUT_SCALAR(UInt32, kAudioDeviceClockAlgorithmRaw);
             case kAudioDevicePropertyClockIsStable: PUT_SCALAR(UInt32, 1);
             case kAudioDevicePropertyNominalSampleRate: PUT_SCALAR(Float64, kSampleRate);
@@ -548,7 +548,7 @@ static OSStatus Initialize(AudioServerPlugInDriverRef inDriver, AudioServerPlugI
     struct mach_timebase_info tb;
     mach_timebase_info(&tb);
     if (tb.denom != 0) { gMachNum = tb.numer; gMachDen = tb.denom; }
-    gStartHostTicks = mach_absolute_time();
+    atomic_store_explicit(&gStartHostTicks, mach_absolute_time(), memory_order_release);
     uint64_t thz = (tb.numer && tb.denom) ? (1000000000ULL * (uint64_t)tb.denom) / (uint64_t)tb.numer : 24000000ULL;
     if (thz) atomic_store(&gTimerHzAtomic, thz);
     TraceWrite("INIT called (M1 speaker bridge)\n");
@@ -674,9 +674,9 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID obj, UInt32 
     if (gIoUsers == 0) {
         atomic_store_explicit(&gOutputOperation, 0, memory_order_relaxed);
         uint64_t anchor = mach_absolute_time();
-        gStartHostTicks = anchor;
-        atomic_store(&gLastSampleTime, 0);
-        gClockSeed++;
+        atomic_store_explicit(&gStartHostTicks, anchor, memory_order_release);
+        atomic_store_explicit(&gFallbackFrames, 0, memory_order_relaxed);
+        atomic_store_explicit(&gDroppedFrames, 0, memory_order_relaxed);
         if (gIoUsers == 0 && !atomic_load(&gBridgeActive)) {
             (void)ConnectKernelBridge();
         }
@@ -706,6 +706,11 @@ static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID obj, UInt32 c
     if (gIoUsers > 0) gIoUsers--;
     if (gIoUsers == 0 && atomic_load(&gBridgeActive) && gConnect) {
         (void)IOConnectCallScalarMethod(gConnect, Nt01AudioSelStopOutput, NULL, 0, NULL, NULL);
+        char timing[144];
+        snprintf(timing, sizeof(timing), "Timing fallback_frames=%llu dropped_frames=%llu\n",
+                 (unsigned long long)atomic_load(&gFallbackFrames),
+                 (unsigned long long)atomic_load(&gDroppedFrames));
+        TraceWrite(timing);
     }
     char b[192];
     snprintf(b, sizeof(b), "StopIO client=%u active_clients=%u out_frames=%llu in_calls=%llu ring_frames=%llu output_op=0x%08x\n",
@@ -721,23 +726,13 @@ static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID obj, UInt32 c
 static OSStatus GetZeroTimeStamp(AudioServerPlugInDriverRef d, AudioObjectID obj, UInt32 clientID, Float64 *outSampleTime, UInt64 *outHostTime, UInt64 *outSeed) {
     (void)d; (void)obj; (void)clientID;
     if (!outSampleTime || !outHostTime || !outSeed) return kErrUnknown;
-    uint64_t now = mach_absolute_time();
-    uint64_t start = __atomic_load_n(&gStartHostTicks, __ATOMIC_RELAXED);
-    uint64_t elapsedTicks = (now >= start) ? (now - start) : 0;
-    uint64_t thz = atomic_load(&gTimerHzAtomic);
-    uint64_t samplePos = (thz > 0) ? ((elapsedTicks * (uint64_t)kSampleRate) / thz) : 0;
-    uint64_t last = atomic_load_explicit(&gLastSampleTime, memory_order_relaxed);
-    for (;;) {
-        uint64_t next = (samplePos < last) ? last : samplePos;
-        if (next == last || atomic_compare_exchange_weak_explicit(&gLastSampleTime, &last, next,
-                                                                  memory_order_relaxed, memory_order_relaxed)) {
-            samplePos = next;
-            break;
-        }
-    }
-    *outSampleTime = (Float64)samplePos;
-    *outHostTime = now;
-    *outSeed = gClockSeed;
+    const uint64_t start = atomic_load_explicit(&gStartHostTicks, memory_order_acquire);
+    const uint64_t hz = atomic_load_explicit(&gTimerHzAtomic, memory_order_relaxed);
+    const Nt01HalStamp stamp = nt01_hal_stamp(start, mach_absolute_time(), hz);
+    *outSampleTime = (Float64)stamp.frame;
+    *outHostTime = stamp.ticks;
+    // A new StartIO anchor changes both the time line and its seed.
+    *outSeed = start ? start : 1u;
     return 0;
 }
 
@@ -788,25 +783,31 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID dev, A
         atomic_fetch_add(&gOutputFramesProcessed, frames);
 
         if (atomic_load_explicit(&gBridgeActive, memory_order_acquire) && gOutRing && gCtl) {
-            uint64_t nowHost = mach_absolute_time();
-            uint64_t start = __atomic_load_n(&gStartHostTicks, __ATOMIC_RELAXED);
-            uint64_t thz = atomic_load(&gTimerHzAtomic);
-            uint64_t elapsedFrames = (thz > 0 && nowHost >= start) ? ((nowHost - start) * (uint64_t)kSampleRate) / thz : 0;
-            uint64_t t = info ? (uint64_t)info->mOutputTime.mSampleTime : elapsedFrames;
-            // Guard against initial sample-time offsets outside our shared ring coordinate window.
-            if (t + frames / 2u < elapsedFrames || t > elapsedFrames + (uint64_t)NT01_AUDIO_RING_FRAMES / 2u) {
-                t = elapsedFrames;
-            }
+            const uint64_t nowHost = mach_absolute_time();
+            const uint64_t start = atomic_load_explicit(&gStartHostTicks, memory_order_acquire);
+            const uint64_t hz = atomic_load_explicit(&gTimerHzAtomic, memory_order_relaxed);
+            const uint64_t elapsed = nt01_hal_elapsed(start, nowHost, hz);
+            const AudioTimeStamp *stamp = info ? &info->mOutputTime : NULL;
+            const bool sampleValid = stamp && (stamp->mFlags & kAudioTimeStampSampleTimeValid);
+            const bool hostValid = stamp && (stamp->mFlags & kAudioTimeStampHostTimeValid) &&
+                                   stamp->mHostTime >= start;
+            const uint64_t hwRead = __atomic_load_n(&gCtl->out_read_frame, __ATOMIC_ACQUIRE);
+            const Nt01HalSpan span = nt01_hal_span(elapsed, nt01_hal_read_floor(elapsed, hwRead), frames, sampleValid,
+                sampleValid ? stamp->mSampleTime : 0.0,
+                hostValid, hostValid ? nt01_hal_elapsed(start, stamp->mHostTime, hz) : 0);
+            if (span.clock_fallback) atomic_fetch_add_explicit(&gFallbackFrames, frames, memory_order_relaxed);
+            if (span.count != frames) atomic_fetch_add_explicit(&gDroppedFrames, frames - span.count, memory_order_relaxed);
 
             const Float32 g = (gMute ? 0.0f : GainForVolume(gVolume));
-            if (g > 0.0f) {
-                const Float32 *src = (const Float32 *)mainBuf;
-                for (UInt32 i = 0; i < frames; ++i, ++t) {
+            if (g > 0.0f && span.count) {
+                const Float32 *src = (const Float32 *)mainBuf + 2u * span.skip;
+                uint64_t t = span.frame;
+                for (UInt32 i = 0; i < span.count; ++i, ++t) {
                     MixStereoAtomic(gOutRing + 2u * ((size_t)t % NT01_AUDIO_RING_FRAMES), src[2u * i] * g, src[2u * i + 1u] * g);
                 }
                 AtomicMaxU64(&gCtl->out_written, t);
                 __atomic_store_n(&gCtl->out_written_host, nowHost, __ATOMIC_RELEASE);
-                atomic_fetch_add_explicit(&gBridgeFramesWritten, frames, memory_order_relaxed);
+                atomic_fetch_add_explicit(&gBridgeFramesWritten, span.count, memory_order_relaxed);
             }
         }
         return 0;
