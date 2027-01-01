@@ -78,6 +78,8 @@ static float    gVolume = 1.0f;
 static uint32_t gMute = 0;
 static atomic_uint gIOClientCount = 0;
 static atomic_ullong gOutputFramesProcessed = 0;
+static atomic_ullong gBridgeFramesWritten = 0;
+static atomic_uint gOutputOperation = 0;
 static atomic_ullong gInputCallbacks = 0;
 
 static uint64_t gStartHostTicks = 0;
@@ -670,6 +672,7 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID obj, UInt32 
     pthread_mutex_lock(&gBridgeLock);
     uint32_t n = atomic_fetch_add(&gIOClientCount, 1) + 1;
     if (gIoUsers == 0) {
+        atomic_store_explicit(&gOutputOperation, 0, memory_order_relaxed);
         uint64_t anchor = mach_absolute_time();
         gStartHostTicks = anchor;
         atomic_store(&gLastSampleTime, 0);
@@ -705,9 +708,11 @@ static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID obj, UInt32 c
         (void)IOConnectCallScalarMethod(gConnect, Nt01AudioSelStopOutput, NULL, 0, NULL, NULL);
     }
     char b[192];
-    snprintf(b, sizeof(b), "StopIO client=%u active_clients=%u out_frames=%llu in_calls=%llu\n", clientID, n,
-             (unsigned long long)atomic_load(&gOutputFramesProcessed),
-             (unsigned long long)atomic_load(&gInputCallbacks));
+    snprintf(b, sizeof(b), "StopIO client=%u active_clients=%u out_frames=%llu in_calls=%llu ring_frames=%llu output_op=0x%08x\n",
+             clientID, n, (unsigned long long)atomic_load(&gOutputFramesProcessed),
+             (unsigned long long)atomic_load(&gInputCallbacks),
+             (unsigned long long)atomic_load(&gBridgeFramesWritten),
+             atomic_load(&gOutputOperation));
     TraceWrite(b);
     pthread_mutex_unlock(&gBridgeLock);
     return 0;
@@ -739,11 +744,13 @@ static OSStatus GetZeroTimeStamp(AudioServerPlugInDriverRef d, AudioObjectID obj
 static OSStatus WillDoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID obj, UInt32 clientID, UInt32 op, Boolean *outWillDo, Boolean *outInPlace) {
     (void)d; (void)obj; (void)clientID;
     if (!outWillDo || !outInPlace) return kErrUnknown;
-    // WriteMix ('rite') is Apple's required device ring-buffer delivery stage; do not also
-    // consume MixOutput ('mixo') so CoreAudio proceeds through to WriteMix once per cycle.
-    *outWillDo = (op == kAudioServerPlugInIOOperationWriteMix ||
+    // NT01 macOS 27.3 can deliver playback through ProcessOutput without WriteMix.
+    // Keep the standard WriteMix path available, but choose exactly one output
+    // operation per StartIO session so the same audio is never fed twice.
+    *outWillDo = (op == kAudioServerPlugInIOOperationProcessOutput ||
+                  op == kAudioServerPlugInIOOperationWriteMix ||
                   op == kAudioServerPlugInIOOperationReadInput) ? true : false;
-    *outInPlace = true;
+    *outInPlace = (op != kAudioServerPlugInIOOperationProcessOutput);
     return 0;
 }
 
@@ -752,8 +759,15 @@ static OSStatus BeginEndIOOk(AudioServerPlugInDriverRef d, AudioObjectID obj, UI
     return 0;
 }
 
+static bool SelectOutputOperation(UInt32 op) {
+    unsigned first = 0;
+    return atomic_compare_exchange_strong_explicit(&gOutputOperation, &first, op,
+                                                    memory_order_relaxed, memory_order_relaxed) ||
+           first == op;
+}
+
 static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID dev, AudioObjectID stream, UInt32 clientID, UInt32 op, UInt32 frames, const AudioServerPlugInIOCycleInfo *info, void *mainBuf, void *secBuf) {
-    (void)d; (void)dev; (void)clientID; (void)secBuf;
+    (void)d; (void)dev; (void)clientID;
     if (op == kAudioServerPlugInIOOperationReadInput) {
         atomic_fetch_add(&gInputCallbacks, 1);
         if (mainBuf && frames > 0) {
@@ -761,9 +775,17 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID dev, A
         }
         return 0;
     }
-    if (op == kAudioServerPlugInIOOperationWriteMix) {
+    const bool process = op == kAudioServerPlugInIOOperationProcessOutput;
+    if (process || op == kAudioServerPlugInIOOperationWriteMix) {
+        if (frames == 0 || !mainBuf) return 0;
+        // ProcessOutput is an out-of-place passthrough; the host still owns the
+        // canonical buffer. The NT01 bridge applies gain only to its own PCM copy.
+        if (process && secBuf && secBuf != mainBuf) {
+            memmove(secBuf, mainBuf, (size_t)frames * kChannels * sizeof(Float32));
+        }
+        if (stream != kObjStreamOut && !(process && stream == kAudioObjectUnknown)) return 0;
+        if (!SelectOutputOperation(op)) return 0;
         atomic_fetch_add(&gOutputFramesProcessed, frames);
-        if (stream != kObjStreamOut || frames == 0 || !mainBuf) return 0;
 
         if (atomic_load_explicit(&gBridgeActive, memory_order_acquire) && gOutRing && gCtl) {
             uint64_t nowHost = mach_absolute_time();
@@ -784,6 +806,7 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID dev, A
                 }
                 AtomicMaxU64(&gCtl->out_written, t);
                 __atomic_store_n(&gCtl->out_written_host, nowHost, __ATOMIC_RELEASE);
+                atomic_fetch_add_explicit(&gBridgeFramesWritten, frames, memory_order_relaxed);
             }
         }
         return 0;
