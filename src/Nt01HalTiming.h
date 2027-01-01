@@ -6,6 +6,12 @@
 #include <stdint.h>
 #include "Nt01AudioAbi.h"
 
+/* The NT01 device delivers 192 frames per 4 ms callback. Advertise the
+ * same fixed clock period that GetZeroTimeStamp actually quantizes to.
+ * Do not mutate the kernel ABI, DMA period, or the read-floor guard. */
+#define NT01_HAL_STAMP_FRAMES 192u
+_Static_assert(NT01_AUDIO_RATE == 250u * NT01_HAL_STAMP_FRAMES, "4 ms HAL clock");
+
 typedef struct { uint64_t frame, ticks; } Nt01HalStamp;
 typedef struct { uint64_t frame; uint32_t skip, count; uint8_t clock_fallback; } Nt01HalSpan;
 
@@ -24,7 +30,7 @@ static inline uint64_t nt01_hal_elapsed(uint64_t origin, uint64_t time, uint64_t
 static inline Nt01HalStamp nt01_hal_stamp(uint64_t origin, uint64_t now, uint64_t hz)
 {
     const uint64_t elapsed = nt01_hal_elapsed(origin, now, hz);
-    const uint64_t sample = elapsed - elapsed % NT01_AUDIO_ZTS_PERIOD_FRAMES;
+    const uint64_t sample = elapsed - elapsed % NT01_HAL_STAMP_FRAMES;
     /* Use the host tick of this sample boundary, not the query's host tick. */
     const uint64_t ticks = nt01_hal_scale(sample, hz, NT01_AUDIO_RATE);
     return (Nt01HalStamp){ sample, ticks > UINT64_MAX - origin ? UINT64_MAX : origin + ticks };

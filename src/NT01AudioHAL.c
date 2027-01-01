@@ -20,6 +20,7 @@
 #include <pthread.h>
 #include "Nt01AudioAbi.h"
 #include "Nt01HalTiming.h"
+#include "Nt01HalCadence.h"
 #include <math.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -85,6 +86,7 @@ static atomic_ullong gInputCallbacks = 0;
 
 static _Atomic uint64_t gStartHostTicks = 0;
 static uint64_t gMachNum = 1, gMachDen = 1;
+static Nt01HalCadence gCadence;
 static _Atomic uint64_t gFallbackFrames = 0, gDroppedFrames = 0;
 static _Atomic uint64_t gTimerHzAtomic = 24000000ULL;
 
@@ -324,7 +326,7 @@ static OSStatus GetProp(AudioObjectID obj, const AudioObjectPropertyAddress *a, 
             case kAudioDevicePropertyModelUID:  PUT_CFSTR(CFSTR("org.unixnu.nt01audiohal.model"));
             case kAudioDevicePropertyTransportType: PUT_SCALAR(UInt32, kAudioDeviceTransportTypeBuiltIn);
             case kAudioDevicePropertyClockDomain: PUT_SCALAR(UInt32, 0);
-            case kAudioDevicePropertyZeroTimeStampPeriod: PUT_SCALAR(UInt32, NT01_AUDIO_ZTS_PERIOD_FRAMES);
+            case kAudioDevicePropertyZeroTimeStampPeriod: PUT_SCALAR(UInt32, NT01_HAL_STAMP_FRAMES);
             case kAudioDevicePropertyClockAlgorithm: PUT_SCALAR(UInt32, kAudioDeviceClockAlgorithmRaw);
             case kAudioDevicePropertyClockIsStable: PUT_SCALAR(UInt32, 1);
             case kAudioDevicePropertyNominalSampleRate: PUT_SCALAR(Float64, kSampleRate);
@@ -675,6 +677,7 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID obj, UInt32 
         atomic_store_explicit(&gOutputOperation, 0, memory_order_relaxed);
         uint64_t anchor = mach_absolute_time();
         atomic_store_explicit(&gStartHostTicks, anchor, memory_order_release);
+        nt01_cadence_reset(&gCadence);
         atomic_store_explicit(&gFallbackFrames, 0, memory_order_relaxed);
         atomic_store_explicit(&gDroppedFrames, 0, memory_order_relaxed);
         if (gIoUsers == 0 && !atomic_load(&gBridgeActive)) {
@@ -711,6 +714,18 @@ static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID obj, UInt32 c
                  (unsigned long long)atomic_load(&gFallbackFrames),
                  (unsigned long long)atomic_load(&gDroppedFrames));
         TraceWrite(timing);
+        char cadence[416];
+#define COUNT(field) ((unsigned long long)atomic_load_explicit(&gCadence.field, memory_order_relaxed))
+        const uint64_t first = COUNT(first_host), last = COUNT(last_host);
+        const uint64_t hz = atomic_load_explicit(&gTimerHzAtomic, memory_order_relaxed);
+        const uint64_t duration = last > first ? nt01_hal_scale(last-first, 1000000u, hz) : 0;
+        snprintf(cadence, sizeof(cadence),
+                 "Cadence period=%u calls=%llu frames=%llu other_size=%llu interval_total_us=%llu "
+                 "invalid=%llu gaps=%llu gap_frames=%llu overlaps=%llu\n",
+                 NT01_HAL_STAMP_FRAMES, COUNT(calls), COUNT(frames), COUNT(other_size),
+                 (unsigned long long)duration, COUNT(invalid), COUNT(gaps), COUNT(gap_frames), COUNT(overlaps));
+#undef COUNT
+        TraceWrite(cadence);
     }
     char b[192];
     snprintf(b, sizeof(b), "StopIO client=%u active_clients=%u out_frames=%llu in_calls=%llu ring_frames=%llu output_op=0x%08x\n",
@@ -789,6 +804,8 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID dev, A
             const uint64_t elapsed = nt01_hal_elapsed(start, nowHost, hz);
             const AudioTimeStamp *stamp = info ? &info->mOutputTime : NULL;
             const bool sampleValid = stamp && (stamp->mFlags & kAudioTimeStampSampleTimeValid);
+            nt01_cadence_note(&gCadence, nowHost, frames, sampleValid,
+                              sampleValid ? stamp->mSampleTime : 0.0);
             const bool hostValid = stamp && (stamp->mFlags & kAudioTimeStampHostTimeValid) &&
                                    stamp->mHostTime >= start;
             const uint64_t hwRead = __atomic_load_n(&gCtl->out_read_frame, __ATOMIC_ACQUIRE);
