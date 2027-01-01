@@ -192,6 +192,7 @@ static bool HasProp(AudioObjectID obj, const AudioObjectPropertyAddress *a) {
             case kAudioDevicePropertyStreams:
             case kAudioDevicePropertyStreamConfiguration:
             case kAudioDevicePropertyNominalSampleRate:
+            case kAudioDevicePropertyAvailableNominalSampleRates:
             case kAudioDevicePropertyZeroTimeStampPeriod:
             case kAudioDevicePropertyClockAlgorithm:
             case kAudioDevicePropertyClockIsStable:
@@ -218,14 +219,25 @@ static bool HasProp(AudioObjectID obj, const AudioObjectPropertyAddress *a) {
         case kAudioStreamPropertyLatency:
         case kAudioStreamPropertyVirtualFormat:
         case kAudioStreamPropertyPhysicalFormat:
-        case 'pfta':
+        case kAudioStreamPropertyAvailablePhysicalFormats:
         case 'svfa':
-        case 'sfma':
+        case kAudioStreamPropertyAvailableVirtualFormats:
         case 'sfav':
             return true;
         default:
             return false;
     }
+}
+
+/* A size query is not a buffer read. Never report success with uninitialized
+ * bytes for a short buffer. Available formats contain a range, not just ASBD. */
+static OSStatus CopyFormatProperty(UInt32 cap, UInt32 *outSize, void *outData,
+                                   const void *source, UInt32 bytes) {
+    *outSize = bytes;
+    if (!outData) return 0;
+    if (cap < bytes) return kAudioHardwareBadPropertySizeError;
+    memcpy(outData, source, bytes);
+    return 0;
 }
 
 static OSStatus GetProp(AudioObjectID obj, const AudioObjectPropertyAddress *a, UInt32 cap, UInt32 *outSize, void *outData) {
@@ -330,6 +342,10 @@ static OSStatus GetProp(AudioObjectID obj, const AudioObjectPropertyAddress *a, 
             case kAudioDevicePropertyClockAlgorithm: PUT_SCALAR(UInt32, kAudioDeviceClockAlgorithmRaw);
             case kAudioDevicePropertyClockIsStable: PUT_SCALAR(UInt32, 1);
             case kAudioDevicePropertyNominalSampleRate: PUT_SCALAR(Float64, kSampleRate);
+            case kAudioDevicePropertyAvailableNominalSampleRates: {
+                const AudioValueRange rate = { kSampleRate, kSampleRate };
+                return CopyFormatProperty(cap, outSize, outData, &rate, sizeof(rate));
+            }
             case kAudioDevicePropertyBufferFrameSize: PUT_SCALAR(UInt32, gBufferFrameSize);
             case kAudioDevicePropertyBufferFrameSizeRange: {
                 AudioValueRange r = {64.0, 4096.0};
@@ -395,20 +411,19 @@ static OSStatus GetProp(AudioObjectID obj, const AudioObjectPropertyAddress *a, 
             PUT_SCALAR(UInt32, (obj == kObjStreamIn) ? kAudioStreamTerminalTypeMicrophone : kAudioStreamTerminalTypeSpeaker);
         case kAudioStreamPropertyStartingChannel: PUT_SCALAR(UInt32, 1);
         case kAudioStreamPropertyLatency: PUT_SCALAR(UInt32, 0);
+        case kAudioStreamPropertyAvailablePhysicalFormats:
+        case kAudioStreamPropertyAvailableVirtualFormats: {
+            AudioStreamRangedDescription available = {0};
+            available.mFormat = MakeASBD();
+            available.mSampleRateRange = (AudioValueRange){ kSampleRate, kSampleRate };
+            return CopyFormatProperty(cap, outSize, outData, &available, sizeof(available));
+        }
         case kAudioStreamPropertyVirtualFormat:
         case kAudioStreamPropertyPhysicalFormat:
-        case 'pfta':
         case 'svfa':
-        case 'sfma':
         case 'sfav': {
-            AudioStreamBasicDescription d = MakeASBD();
-            UInt32 sz = (UInt32)sizeof(d);
-            *outSize = sz;
-            if (outData) {
-                if (cap < sz) return 0;
-                memcpy(outData, &d, sz);
-            }
-            return 0;
+            const AudioStreamBasicDescription current = MakeASBD();
+            return CopyFormatProperty(cap, outSize, outData, &current, sizeof(current));
         }
         default:
             *outSize = 0; return 0;
