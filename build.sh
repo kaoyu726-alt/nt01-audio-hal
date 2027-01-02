@@ -28,7 +28,7 @@ nm -gU "$BUNDLE/Contents/MacOS/NT01AudioHAL" | grep "AudioServerPlugIn_Initializ
 ls -la "$BUNDLE/Contents/MacOS/NT01AudioHAL" "$STAGE/AudioHALProbe"
 
 echo "=== Running host unit tests ==="
-TEST_CFLAGS=(-mmacosx-version-min=13.0 -isysroot "$SDK" -Wall -Wextra -Werror -Wno-multichar -Wno-unused-parameter -O2)
+TEST_CFLAGS=(-mmacosx-version-min=13.0 -isysroot "$SDK" -Wall -Wextra -Werror -Wno-multichar -Wno-unused-parameter -Wno-unused-function -O2)
 clang "${TEST_CFLAGS[@]}" -Isrc src/test_nt01_hal_formats.c \
   -framework CoreAudio -framework CoreFoundation -framework IOKit \
   -o build/test_nt01_hal_formats

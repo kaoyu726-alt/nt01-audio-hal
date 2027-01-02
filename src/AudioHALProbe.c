@@ -72,7 +72,6 @@ int main(void) {
 
     AudioObjectID target = 0;
     for (UInt32 i = 0; i < count; i++) {
-        UInt32 sz = 0;
         CFStringRef uid = NULL, name = NULL;
         AudioObjectPropertyAddress ua = {kAudioDevicePropertyDeviceUID, kAudioObjectPropertyScopeGlobal, 0};
         AudioObjectPropertyAddress na = {kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal, 0};
