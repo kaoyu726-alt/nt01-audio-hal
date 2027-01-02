@@ -128,6 +128,28 @@ static AudioStreamBasicDescription MakeASBD(void) {
     return d;
 }
 
+typedef struct {
+    AudioChannelLayoutTag   mChannelLayoutTag;
+    AudioChannelBitmap      mChannelBitmap;
+    UInt32                  mNumberChannelDescriptions;
+    AudioChannelDescription mChannelDescriptions[2];
+} Nt01StereoChannelLayout;
+
+_Static_assert(sizeof(Nt01StereoChannelLayout) ==
+               offsetof(AudioChannelLayout, mChannelDescriptions) + 2u * sizeof(AudioChannelDescription),
+               "stereo channel layout size mismatch");
+
+static Nt01StereoChannelLayout MakeStereoChannelLayout(void) {
+    Nt01StereoChannelLayout l;
+    memset(&l, 0, sizeof(l));
+    l.mChannelLayoutTag = kAudioChannelLayoutTag_UseChannelDescriptions;
+    l.mChannelBitmap = 0;
+    l.mNumberChannelDescriptions = 2;
+    l.mChannelDescriptions[0].mChannelLabel = kAudioChannelLabel_Left;
+    l.mChannelDescriptions[1].mChannelLabel = kAudioChannelLabel_Right;
+    return l;
+}
+
 static bool IsValidObject(AudioObjectID id) {
     return id == kAudioObjectPlugInObject || id == kObjDevice || id == kObjStreamOut || id == kObjStreamIn || id == kObjVolCtrl || id == kObjMuteCtrl;
 }
@@ -155,6 +177,27 @@ static UInt32 StreamIDsForScope(AudioObjectPropertyScope scope, AudioObjectID *o
     return n;
 }
 
+static UInt32 OwnedIDsForDevice(AudioObjectPropertyScope scope, AudioObjectID *out, UInt32 cap) {
+    AudioObjectID ids[4];
+    UInt32 n = 0;
+    if (scope == kAudioObjectPropertyScopeInput) {
+        ids[n++] = kObjStreamIn;
+    } else if (scope == kAudioObjectPropertyScopeOutput) {
+        ids[n++] = kObjStreamOut;
+        ids[n++] = kObjVolCtrl;
+        ids[n++] = kObjMuteCtrl;
+    } else if (scope == kAudioObjectPropertyScopeGlobal) {
+        ids[n++] = kObjStreamIn;
+        ids[n++] = kObjStreamOut;
+        ids[n++] = kObjVolCtrl;
+        ids[n++] = kObjMuteCtrl;
+    }
+    if (out && cap >= n && n > 0) {
+        memcpy(out, ids, n * sizeof(AudioObjectID));
+    }
+    return n;
+}
+
 static bool HasProp(AudioObjectID obj, const AudioObjectPropertyAddress *a) {
     if (!IsValidObject(obj) || !a) return false;
     const AudioObjectPropertySelector sel = a->mSelector;
@@ -173,7 +216,9 @@ static bool HasProp(AudioObjectID obj, const AudioObjectPropertyAddress *a) {
     }
 
     if (obj == kAudioObjectPlugInObject) {
-        return (sel == kAudioPlugInPropertyResourceBundle) || (sel == kAudioHardwarePropertyDevices);
+        return (sel == kAudioPlugInPropertyResourceBundle) ||
+               (sel == kAudioHardwarePropertyDevices) ||
+               (sel == kAudioObjectPropertyOwnedObjects);
     }
 
     if (obj == kObjVolCtrl) {
@@ -185,6 +230,7 @@ static bool HasProp(AudioObjectID obj, const AudioObjectPropertyAddress *a) {
 
     if (obj == kObjDevice) {
         switch (sel) {
+            case kAudioObjectPropertyOwnedObjects:
             case kAudioDevicePropertyDeviceUID:
             case kAudioDevicePropertyModelUID:
             case kAudioDevicePropertyTransportType:
@@ -198,8 +244,15 @@ static bool HasProp(AudioObjectID obj, const AudioObjectPropertyAddress *a) {
             case kAudioDevicePropertyClockIsStable:
             case kAudioDevicePropertyBufferFrameSize:
             case kAudioDevicePropertyBufferFrameSizeRange:
+            case kAudioDevicePropertyDeviceIsAlive:
+            case kAudioDevicePropertyDeviceIsRunning:
+            case kAudioDevicePropertyIsHidden:
             case 'ctrl':
                 return true;
+            case kAudioDevicePropertyDeviceCanBeDefaultDevice:
+            case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice:
+            case kAudioDevicePropertyPreferredChannelsForStereo:
+            case kAudioDevicePropertyPreferredChannelLayout:
             case kAudioDevicePropertyLatency:
             case kAudioDevicePropertySafetyOffset:
                 return sc == kAudioObjectPropertyScopeInput || sc == kAudioObjectPropertyScopeOutput || sc == kAudioObjectPropertyScopeGlobal;
@@ -213,6 +266,7 @@ static bool HasProp(AudioObjectID obj, const AudioObjectPropertyAddress *a) {
 
     // Stream objects
     switch (sel) {
+        case kAudioStreamPropertyIsActive:
         case kAudioStreamPropertyDirection:
         case kAudioStreamPropertyTerminalType:
         case kAudioStreamPropertyStartingChannel:
@@ -236,7 +290,7 @@ static OSStatus CopyFormatProperty(UInt32 cap, UInt32 *outSize, void *outData,
     *outSize = bytes;
     if (!outData) return 0;
     if (cap < bytes) return kAudioHardwareBadPropertySizeError;
-    memcpy(outData, source, bytes);
+    if (bytes > 0) memcpy(outData, source, bytes);
     return 0;
 }
 
@@ -252,7 +306,7 @@ static OSStatus GetProp(AudioObjectID obj, const AudioObjectPropertyAddress *a, 
         UInt32 _sz = (UInt32)sizeof(TYPE); \
         *outSize = _sz; \
         if (outData) { \
-            if (cap < _sz) return 0; \
+            if (cap < _sz) return kAudioHardwareBadPropertySizeError; \
             memcpy(outData, &_v, _sz); \
         } \
         return 0; \
@@ -263,7 +317,7 @@ static OSStatus GetProp(AudioObjectID obj, const AudioObjectPropertyAddress *a, 
         UInt32 _sz = (UInt32)sizeof(CFStringRef); \
         *outSize = _sz; \
         if (outData) { \
-            if (cap < _sz) return 0; \
+            if (cap < _sz) return kAudioHardwareBadPropertySizeError; \
             *(CFStringRef *)outData = _s; \
         } \
         return 0; \
@@ -294,15 +348,9 @@ static OSStatus GetProp(AudioObjectID obj, const AudioObjectPropertyAddress *a, 
 
     if (obj == kAudioObjectPlugInObject) {
         if (sel == kAudioPlugInPropertyResourceBundle) PUT_CFSTR(CFSTR(""));
-        if (sel == kAudioHardwarePropertyDevices) {
-            AudioObjectID devIds[1] = { kObjDevice };
-            UInt32 sz = (UInt32)sizeof(devIds);
-            *outSize = sz;
-            if (outData) {
-                if (cap < sz) return 0;
-                memcpy(outData, devIds, sz);
-            }
-            return 0;
+        if (sel == kAudioHardwarePropertyDevices || sel == kAudioObjectPropertyOwnedObjects) {
+            const AudioObjectID devIds[1] = { kObjDevice };
+            return CopyFormatProperty(cap, outSize, outData, devIds, (UInt32)sizeof(devIds));
         }
         *outSize = 0; return 0;
     }
@@ -314,11 +362,8 @@ static OSStatus GetProp(AudioObjectID obj, const AudioObjectPropertyAddress *a, 
             case 'lcsv': PUT_SCALAR(Float32, gVolume);
             case 'lcdv': PUT_SCALAR(Float32, VolToDb(gVolume));
             case 'lcdr': {
-                AudioValueRange r = {-60.0, 0.0};
-                UInt32 sz = (UInt32)sizeof(r);
-                *outSize = sz;
-                if (outData && cap >= sz) memcpy(outData, &r, sz);
-                return 0;
+                const AudioValueRange r = {-60.0, 0.0};
+                return CopyFormatProperty(cap, outSize, outData, &r, (UInt32)sizeof(r));
             }
             default: *outSize = 0; return 0;
         }
@@ -334,6 +379,12 @@ static OSStatus GetProp(AudioObjectID obj, const AudioObjectPropertyAddress *a, 
 
     if (obj == kObjDevice) {
         switch (sel) {
+            case kAudioObjectPropertyOwnedObjects: {
+                AudioObjectID tmp[4];
+                UInt32 n = OwnedIDsForDevice(sc, tmp, 4);
+                UInt32 sz = n * (UInt32)sizeof(AudioObjectID);
+                return CopyFormatProperty(cap, outSize, outData, tmp, sz);
+            }
             case kAudioDevicePropertyDeviceUID: PUT_CFSTR(CFSTR("org.unixnu.nt01audiohal.device"));
             case kAudioDevicePropertyModelUID:  PUT_CFSTR(CFSTR("org.unixnu.nt01audiohal.model"));
             case kAudioDevicePropertyTransportType: PUT_SCALAR(UInt32, kAudioDeviceTransportTypeBuiltIn);
@@ -341,6 +392,25 @@ static OSStatus GetProp(AudioObjectID obj, const AudioObjectPropertyAddress *a, 
             case kAudioDevicePropertyZeroTimeStampPeriod: PUT_SCALAR(UInt32, NT01_HAL_STAMP_FRAMES);
             case kAudioDevicePropertyClockAlgorithm: PUT_SCALAR(UInt32, kAudioDeviceClockAlgorithmRaw);
             case kAudioDevicePropertyClockIsStable: PUT_SCALAR(UInt32, 1);
+            case kAudioDevicePropertyDeviceIsAlive: PUT_SCALAR(UInt32, 1u);
+            case kAudioDevicePropertyDeviceIsRunning:
+                PUT_SCALAR(UInt32, atomic_load_explicit(&gIOClientCount, memory_order_relaxed) ? 1u : 0u);
+            case kAudioDevicePropertyIsHidden: PUT_SCALAR(UInt32, 0u);
+            case kAudioDevicePropertyDeviceCanBeDefaultDevice:
+                PUT_SCALAR(UInt32, (sc == kAudioObjectPropertyScopeInput ||
+                                    sc == kAudioObjectPropertyScopeOutput ||
+                                    sc == kAudioObjectPropertyScopeGlobal) ? 1u : 0u);
+            case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice:
+                PUT_SCALAR(UInt32, (sc == kAudioObjectPropertyScopeOutput ||
+                                    sc == kAudioObjectPropertyScopeGlobal) ? 1u : 0u);
+            case kAudioDevicePropertyPreferredChannelsForStereo: {
+                const UInt32 ch[2] = { 1u, 2u };
+                return CopyFormatProperty(cap, outSize, outData, ch, (UInt32)sizeof(ch));
+            }
+            case kAudioDevicePropertyPreferredChannelLayout: {
+                const Nt01StereoChannelLayout layout = MakeStereoChannelLayout();
+                return CopyFormatProperty(cap, outSize, outData, &layout, (UInt32)sizeof(layout));
+            }
             case kAudioDevicePropertyNominalSampleRate: PUT_SCALAR(Float64, kSampleRate);
             case kAudioDevicePropertyAvailableNominalSampleRates: {
                 const AudioValueRange rate = { kSampleRate, kSampleRate };
@@ -348,36 +418,26 @@ static OSStatus GetProp(AudioObjectID obj, const AudioObjectPropertyAddress *a, 
             }
             case kAudioDevicePropertyBufferFrameSize: PUT_SCALAR(UInt32, gBufferFrameSize);
             case kAudioDevicePropertyBufferFrameSizeRange: {
-                AudioValueRange r = {64.0, 4096.0};
-                UInt32 sz = (UInt32)sizeof(AudioValueRange);
-                *outSize = sz;
-                if (outData) {
-                    if (cap < sz) return 0;
-                    memcpy(outData, &r, sz);
-                }
-                return 0;
+                const AudioValueRange r = {64.0, 4096.0};
+                return CopyFormatProperty(cap, outSize, outData, &r, (UInt32)sizeof(r));
             }
             case kAudioDevicePropertyLatency: PUT_SCALAR(UInt32, 0);
             case kAudioDevicePropertySafetyOffset: PUT_SCALAR(UInt32, 64);
             case kAudioDevicePropertyVolumeScalar: PUT_SCALAR(Float32, gVolume);
             case kAudioDevicePropertyMute: PUT_SCALAR(UInt32, gMute);
             case 'ctrl': {
-                AudioObjectID cl[2] = { kObjVolCtrl, kObjMuteCtrl };
-                UInt32 sz = (UInt32)sizeof(cl);
-                *outSize = sz;
-                if (outData && cap >= sz) memcpy(outData, cl, sz);
-                return 0;
+                if (sc == kAudioObjectPropertyScopeInput) {
+                    *outSize = 0;
+                    return 0;
+                }
+                const AudioObjectID cl[2] = { kObjVolCtrl, kObjMuteCtrl };
+                return CopyFormatProperty(cap, outSize, outData, cl, (UInt32)sizeof(cl));
             }
             case kAudioDevicePropertyStreams: {
                 AudioObjectID tmp[2];
                 UInt32 n = StreamIDsForScope(sc, tmp, 2);
                 UInt32 sz = n * (UInt32)sizeof(AudioObjectID);
-                *outSize = sz;
-                if (outData && n > 0) {
-                    if (cap < sz) return 0;
-                    memcpy(outData, tmp, sz);
-                }
-                return 0;
+                return CopyFormatProperty(cap, outSize, outData, tmp, sz);
             }
             case kAudioDevicePropertyStreamConfiguration: {
                 AudioObjectID tmp[2];
@@ -387,7 +447,7 @@ static OSStatus GetProp(AudioObjectID obj, const AudioObjectPropertyAddress *a, 
                 UInt32 sz = (UInt32)bytes;
                 *outSize = sz;
                 if (outData) {
-                    if (cap < sz) return 0;
+                    if (cap < sz) return kAudioHardwareBadPropertySizeError;
                     memset(outData, 0, sz);
                     AudioBufferList *abl = (AudioBufferList *)outData;
                     abl->mNumberBuffers = n;
@@ -406,6 +466,7 @@ static OSStatus GetProp(AudioObjectID obj, const AudioObjectPropertyAddress *a, 
 
     // Stream objects
     switch (sel) {
+        case kAudioStreamPropertyIsActive: PUT_SCALAR(UInt32, 1u);
         case kAudioStreamPropertyDirection: PUT_SCALAR(UInt32, (obj == kObjStreamIn) ? 1u : 0u);
         case kAudioStreamPropertyTerminalType:
             PUT_SCALAR(UInt32, (obj == kObjStreamIn) ? kAudioStreamTerminalTypeMicrophone : kAudioStreamTerminalTypeSpeaker);

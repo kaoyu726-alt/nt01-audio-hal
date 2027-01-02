@@ -26,3 +26,13 @@ clang "${CFLAGS[@]}" src/AudioHALProbe.c \
 echo "=== Checking exported factory symbol ==="
 nm -gU "$BUNDLE/Contents/MacOS/NT01AudioHAL" | grep "AudioServerPlugIn_Initialize"
 ls -la "$BUNDLE/Contents/MacOS/NT01AudioHAL" "$STAGE/AudioHALProbe"
+
+echo "=== Running host unit tests ==="
+TEST_CFLAGS=(-mmacosx-version-min=13.0 -isysroot "$SDK" -Wall -Wextra -Werror -Wno-multichar -Wno-unused-parameter -O2)
+clang "${TEST_CFLAGS[@]}" -Isrc src/test_nt01_hal_formats.c \
+  -framework CoreAudio -framework CoreFoundation -framework IOKit \
+  -o build/test_nt01_hal_formats
+./build/test_nt01_hal_formats
+clang "${TEST_CFLAGS[@]}" -Isrc src/test_nt01_hal_timing.c -lm \
+  -o build/test_nt01_hal_timing
+./build/test_nt01_hal_timing

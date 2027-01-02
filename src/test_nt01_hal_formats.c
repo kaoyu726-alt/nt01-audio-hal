@@ -40,4 +40,55 @@ int main(void) {
     }
     printf("PASS 27 format/scope cases including short buffers; current=%zu available=%zu rates=%zu\n",
            sizeof(current),sizeof(available),sizeof(rate));
+
+    const AudioObjectID pluginOwned[1] = { kObjDevice };
+    verify(kAudioObjectPlugInObject, kAudioObjectPropertyOwnedObjects, kAudioObjectPropertyScopeGlobal,
+           pluginOwned, (UInt32)sizeof(pluginOwned));
+    const AudioObjectID devOwnedIn[1] = { kObjStreamIn };
+    const AudioObjectID devOwnedOut[3] = { kObjStreamOut, kObjVolCtrl, kObjMuteCtrl };
+    const AudioObjectID devOwnedGlob[4] = { kObjStreamIn, kObjStreamOut, kObjVolCtrl, kObjMuteCtrl };
+    verify(kObjDevice, kAudioObjectPropertyOwnedObjects, kAudioObjectPropertyScopeInput,
+           devOwnedIn, (UInt32)sizeof(devOwnedIn));
+    verify(kObjDevice, kAudioObjectPropertyOwnedObjects, kAudioObjectPropertyScopeOutput,
+           devOwnedOut, (UInt32)sizeof(devOwnedOut));
+    verify(kObjDevice, kAudioObjectPropertyOwnedObjects, kAudioObjectPropertyScopeGlobal,
+           devOwnedGlob, (UInt32)sizeof(devOwnedGlob));
+
+    const UInt32 one = 1u, zero = 0u;
+    const UInt32 stereoPair[2] = { 1u, 2u };
+    const Nt01StereoChannelLayout layout = MakeStereoChannelLayout();
+    assert(sizeof(layout) == 52u);
+    assert(layout.mChannelLayoutTag == kAudioChannelLayoutTag_UseChannelDescriptions);
+    assert(layout.mNumberChannelDescriptions == 2u);
+    assert(layout.mChannelDescriptions[0].mChannelLabel == kAudioChannelLabel_Left);
+    assert(layout.mChannelDescriptions[1].mChannelLabel == kAudioChannelLabel_Right);
+    for (unsigned s = 0; s < 3; s++) {
+        verify(kObjDevice, kAudioDevicePropertyPreferredChannelsForStereo, scopes[s],
+               stereoPair, (UInt32)sizeof(stereoPair));
+        verify(kObjDevice, kAudioDevicePropertyPreferredChannelLayout, scopes[s],
+               &layout, (UInt32)sizeof(layout));
+        verify(kObjDevice, kAudioDevicePropertyDeviceCanBeDefaultDevice, scopes[s],
+               &one, (UInt32)sizeof(one));
+        const UInt32 expectSys = (scopes[s] == kAudioObjectPropertyScopeInput) ? 0u : 1u;
+        verify(kObjDevice, kAudioDevicePropertyDeviceCanBeDefaultSystemDevice, scopes[s],
+               &expectSys, (UInt32)sizeof(expectSys));
+    }
+    verify(kObjDevice, kAudioDevicePropertyDeviceIsAlive, kAudioObjectPropertyScopeGlobal, &one, (UInt32)sizeof(one));
+    verify(kObjDevice, kAudioDevicePropertyDeviceIsRunning, kAudioObjectPropertyScopeGlobal, &zero, (UInt32)sizeof(zero));
+    verify(kObjDevice, kAudioDevicePropertyIsHidden, kAudioObjectPropertyScopeGlobal, &zero, (UInt32)sizeof(zero));
+    verify(kObjStreamOut, kAudioStreamPropertyIsActive, kAudioObjectPropertyScopeGlobal, &one, (UInt32)sizeof(one));
+    verify(kObjStreamIn, kAudioStreamPropertyIsActive, kAudioObjectPropertyScopeGlobal, &one, (UInt32)sizeof(one));
+
+    const AudioObjectID ctrlOut[2] = { kObjVolCtrl, kObjMuteCtrl };
+    verify(kObjDevice, 'ctrl', kAudioObjectPropertyScopeOutput, ctrlOut, (UInt32)sizeof(ctrlOut));
+    verify(kObjDevice, 'ctrl', kAudioObjectPropertyScopeGlobal, ctrlOut, (UInt32)sizeof(ctrlOut));
+    {
+        AudioObjectPropertyAddress ca = { 'ctrl', kAudioObjectPropertyScopeInput, 0 };
+        UInt32 sz = 99u;
+        assert(DriverHasProperty(NULL, kObjDevice, 0, &ca));
+        assert(!DriverGetPropertyDataSize(NULL, kObjDevice, 0, &ca, 0, NULL, &sz) && sz == 0u);
+        UInt32 buf[2] = { 0 };
+        assert(!DriverGetPropertyData(NULL, kObjDevice, 0, &ca, 0, NULL, sizeof(buf), &sz, buf) && sz == 0u);
+    }
+    printf("PASS standard HAL property tests (owned/stereo/layout/alive/running/hidden/default/active/ctrl)\n");
 }

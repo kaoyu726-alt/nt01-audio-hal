@@ -118,6 +118,47 @@ int main(void) {
         OSStatus fs = AudioObjectGetPropertyData(streams[0], &fa, 0, NULL, &dsz, &asbd);
         CHECK("output_stream_format", fs == 0 && asbd.mFormatID == kAudioFormatLinearPCM && asbd.mChannelsPerFrame == 2,
               "fmtID=0x%x channels=%u flags=0x%x bytesPerFrame=%u", asbd.mFormatID, asbd.mChannelsPerFrame, asbd.mFormatFlags, asbd.mBytesPerFrame);
+
+        UInt32 isAct = 0, asz = sizeof(isAct);
+        AudioObjectPropertyAddress aa = {kAudioStreamPropertyIsActive, kAudioObjectPropertyScopeGlobal, 0};
+        OSStatus actRc = AudioObjectGetPropertyData(streams[0], &aa, 0, NULL, &asz, &isAct);
+        CHECK("output_stream_is_active", actRc == 0 && isAct == 1u, "rc=%d isActive=%u", actRc, isAct);
+    }
+
+    // Standard device properties: preferred stereo channels, layout, owned objects
+    {
+        UInt32 prefCh[2] = {0, 0}, psz = sizeof(prefCh);
+        AudioObjectPropertyAddress pa = {kAudioDevicePropertyPreferredChannelsForStereo, kAudioObjectPropertyScopeOutput, 0};
+        OSStatus prc = AudioObjectGetPropertyData(target, &pa, 0, NULL, &psz, prefCh);
+        CHECK("preferred_channels_for_stereo", prc == 0 && psz == 8 && prefCh[0] == 1 && prefCh[1] == 2,
+              "rc=%d size=%u ch={%u,%u}", prc, psz, prefCh[0], prefCh[1]);
+
+        unsigned char layoutBuf[128] = {0};
+        UInt32 lsz = 0;
+        AudioObjectPropertyAddress la = {kAudioDevicePropertyPreferredChannelLayout, kAudioObjectPropertyScopeOutput, 0};
+        OSStatus lszRc = AudioObjectGetPropertyDataSize(target, &la, 0, NULL, &lsz);
+        UInt32 lcap = (lsz <= sizeof(layoutBuf)) ? lsz : sizeof(layoutBuf);
+        OSStatus lrc = (lszRc == 0 && lsz > 0) ? AudioObjectGetPropertyData(target, &la, 0, NULL, &lcap, layoutBuf) : -1;
+        const AudioChannelLayout *acl = (const AudioChannelLayout *)layoutBuf;
+        int okLayout = (lszRc == 0 && lrc == 0 && lsz >= 52 &&
+                        acl->mChannelLayoutTag == kAudioChannelLayoutTag_UseChannelDescriptions &&
+                        acl->mNumberChannelDescriptions == 2 &&
+                        acl->mChannelDescriptions[0].mChannelLabel == kAudioChannelLabel_Left &&
+                        acl->mChannelDescriptions[1].mChannelLabel == kAudioChannelLabel_Right);
+        CHECK("preferred_channel_layout", okLayout,
+              "szRc=%d size=%u rc=%d tag=0x%x n=%u labels={%u,%u}",
+              lszRc, lsz, lrc, acl->mChannelLayoutTag, acl->mNumberChannelDescriptions,
+              acl->mChannelDescriptions[0].mChannelLabel, acl->mChannelDescriptions[1].mChannelLabel);
+
+        AudioObjectID owned[16] = {0};
+        UInt32 osz = 0;
+        AudioObjectPropertyAddress oa = {kAudioObjectPropertyOwnedObjects, kAudioObjectPropertyScopeGlobal, 0};
+        OSStatus oszRc = AudioObjectGetPropertyDataSize(target, &oa, 0, NULL, &osz);
+        UInt32 ocap = (osz <= sizeof(owned)) ? osz : sizeof(owned);
+        OSStatus orc = (oszRc == 0 && osz > 0) ? AudioObjectGetPropertyData(target, &oa, 0, NULL, &ocap, owned) : -1;
+        UInt32 nOwned = (orc == 0) ? (ocap / (UInt32)sizeof(AudioObjectID)) : 0;
+        CHECK("owned_objects", oszRc == 0 && orc == 0 && nOwned >= 4,
+              "szRc=%d rc=%d count=%u", oszRc, orc, nOwned);
     }
 
     // Volume round-trip
@@ -155,6 +196,7 @@ int main(void) {
     }
     CHECK("volume_and_mute_controls_present", volCtrl != 0 && muteCtrl != 0, "volCtrl=%u muteCtrl=%u", volCtrl, muteCtrl);
 
+    const Float32 restoreVol = (vst == 0 && vol >= 0.0f && vol <= 1.0f) ? vol : 0.5f;
     if (volCtrl) {
         AudioObjectPropertyAddress lcsvAddr = {'lcsv', kAudioObjectPropertyScopeOutput, 0};
         Float32 lv = 0.33f;
@@ -162,8 +204,7 @@ int main(void) {
         Float32 lread = -1.0f; UInt32 lrsz = sizeof(lread);
         AudioObjectGetPropertyData(volCtrl, &lcsvAddr, 0, NULL, &lrsz, &lread);
         CHECK("volume_control_lcsv_roundtrip", lset == 0 && fabs(lread - 0.33f) < 0.001, "set 0.33 rc=%d readback=%.3f", lset, lread);
-        Float32 back1 = 1.0f;
-        AudioObjectSetPropertyData(volCtrl, &lcsvAddr, 0, NULL, sizeof(back1), &back1);
+        AudioObjectSetPropertyData(volCtrl, &lcsvAddr, 0, NULL, sizeof(restoreVol), &restoreVol);
     }
     if (muteCtrl) {
         AudioObjectPropertyAddress bcvlAddr = {'bcvl', kAudioObjectPropertyScopeOutput, 0};
@@ -175,8 +216,7 @@ int main(void) {
         AudioObjectSetPropertyData(muteCtrl, &bcvlAddr, 0, NULL, sizeof(mzero), &mzero);
     }
 
-    Float32 one = 1.0f;
-    AudioObjectSetPropertyData(target, &volAddr, 0, NULL, sizeof(one), &one);
+    AudioObjectSetPropertyData(target, &volAddr, 0, NULL, sizeof(restoreVol), &restoreVol);
 
     // IO test (real output IO callbacks over 0.6s)
     atomic_store(&gIOCallbacks, 0);
